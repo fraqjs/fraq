@@ -192,9 +192,8 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
           off: (type, handler) => this.#logEvents.off(type, handler),
         };
         this.logger = new Logger((message) => this.#logEvents.emit('log', message), `context:${name}`);
-        this.#services = new ServiceRegistry(parent ? parent.#services : undefined);
-
         const getState = () => this.#lifecycle.state;
+        this.#services = new ServiceRegistry(parent ? parent.#services : undefined, name, getState);
         this.#timers = this.#subsystems.register({
           name: 'timers',
           create: () => new TimerRegistry(name, this.logger, getState),
@@ -244,7 +243,7 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
             ? (_context, plugin) => pluginContextOptions.starting?.({ context, systems: this.#systems, plugin })
             : undefined,
         };
-        this.#plugins = new PluginRegistry(context, this.#services, this.path, registryOptions);
+        this.#plugins = new PluginRegistry(context, name, getState, this.#services, this.path, registryOptions);
         this.#lifecycle = new LifecycleManager(
           name,
           this.#plugins,

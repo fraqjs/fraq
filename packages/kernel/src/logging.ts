@@ -1,4 +1,4 @@
-import mitt, { type Emitter } from 'mitt';
+import mitt, { type Emitter, type Handler, type WildcardHandler } from 'mitt';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -25,7 +25,30 @@ export interface LogEmitter {
 }
 
 export function createLogEmitter(): Emitter<LogEvents> {
-  return mitt<LogEvents>();
+  const emitter = mitt<LogEvents>();
+  const emit = ((type: keyof LogEvents, event?: LogMessage) => {
+    const handlers = emitter.all.get(type) as Handler<LogMessage>[] | undefined;
+    if (handlers) {
+      for (const handler of [...handlers]) {
+        try {
+          handler(event as LogMessage);
+        } catch {
+          // Isolate subscriber errors so logging never disrupts control flow.
+        }
+      }
+    }
+    const wildcardHandlers = emitter.all.get('*') as WildcardHandler<LogEvents>[] | undefined;
+    if (wildcardHandlers) {
+      for (const handler of [...wildcardHandlers]) {
+        try {
+          handler(type, event as LogMessage);
+        } catch {
+          // Isolate subscriber errors so logging never disrupts control flow.
+        }
+      }
+    }
+  }) as Emitter<LogEvents>['emit'];
+  return { ...emitter, emit };
 }
 
 export class Logger {

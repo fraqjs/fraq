@@ -7,6 +7,7 @@ import {
   type ServiceScope,
   type ServiceToken,
 } from '../service';
+import type { ContextState } from './lifecycle';
 
 type ServiceProvider<C extends object> =
   | {
@@ -44,9 +45,20 @@ export class ServiceRegistry<C extends object> {
   private readonly resolvingScopedProviders = new Map<object, Set<ServiceProvider<C>>>();
   private readonly instances: object[] = [];
 
-  constructor(private readonly parent?: ServiceRegistry<C>) {}
+  constructor(
+    private readonly parent: ServiceRegistry<C> | undefined,
+    private readonly contextName: string,
+    private readonly getState: () => ContextState,
+  ) {}
 
   provide<T extends object>(service: ServiceClass<T>, instanceOrFactory: T | ScopedServiceFactory<T, C>): void {
+    const state = this.getState();
+    if (state === 'stopping') {
+      throw new Error(`Context "${this.contextName}" cannot provide services while it is stopping.`);
+    }
+    if (state === 'stopped') {
+      throw new Error(`Context "${this.contextName}" cannot provide services after it has stopped.`);
+    }
     if (this.providers.has(service.token.key)) {
       throw new Error(`Service ${service.token.key} has already been provided in this context.`);
     }
@@ -66,6 +78,9 @@ export class ServiceRegistry<C extends object> {
   }
 
   resolve<T extends object>(identifier: ServiceIdentifier<T>, scope: ServiceResolutionScope<C>): T {
+    if (this.getState() === 'stopped') {
+      throw new Error(`Context "${this.contextName}" cannot resolve services after it has stopped.`);
+    }
     const token = getServiceToken(identifier);
     const instance = this.tryResolve(token, scope);
     if (instance === undefined) {
@@ -75,6 +90,9 @@ export class ServiceRegistry<C extends object> {
   }
 
   tryResolve<T extends object>(identifier: ServiceIdentifier<T>, scope: ServiceResolutionScope<C>): T | undefined {
+    if (this.getState() === 'stopped') {
+      return undefined;
+    }
     const token = getServiceToken(identifier);
     const provider = this.findProvider(token);
     if (!provider) {
@@ -116,6 +134,9 @@ export class ServiceRegistry<C extends object> {
   }
 
   isProvided<T extends object>(identifier: ServiceIdentifier<T>): boolean {
+    if (this.getState() === 'stopped') {
+      return false;
+    }
     return this.findProvider(getServiceToken(identifier)) !== undefined;
   }
 
@@ -137,15 +158,22 @@ export class ServiceRegistry<C extends object> {
 
   async dispose(): Promise<unknown[]> {
     const errors: unknown[] = [];
-    for (const instance of this.instances.toReversed()) {
-      if (!isDisposable(instance)) {
-        continue;
+    try {
+      for (const instance of this.instances.toReversed()) {
+        if (!isDisposable(instance)) {
+          continue;
+        }
+        try {
+          await instance.dispose();
+        } catch (error) {
+          errors.push(error);
+        }
       }
-      try {
-        await instance.dispose();
-      } catch (error) {
-        errors.push(error);
-      }
+    } finally {
+      this.providers.clear();
+      this.scopedInstances.clear();
+      this.resolvingScopedProviders.clear();
+      this.instances.length = 0;
     }
     return errors;
   }

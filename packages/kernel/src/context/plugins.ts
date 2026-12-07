@@ -1,5 +1,6 @@
 import type { Injection, OptionalInjection, ParameterList, PluginDefinition } from '../plugin';
 import type { ServiceClass, ServiceIdentifier } from '../service';
+import type { ContextState } from './lifecycle';
 import type { ServiceRegistry, ServiceResolutionScope } from './services';
 
 type AnyPlugin<C extends object> = PluginDefinition<C, ParameterList>;
@@ -73,12 +74,27 @@ export class PluginRegistry<C extends object> {
 
   constructor(
     private readonly context: C,
+    private readonly contextName: string,
+    private readonly getState: () => ContextState,
     private readonly services: ServiceRegistry<C>,
     private readonly contextPath: readonly string[],
     private readonly options: PluginRegistryOptions<C>,
   ) {}
 
   install<T extends ParameterList>(plugin: PluginDefinition<C, T>, ...args: T): void {
+    const state = this.getState();
+    if (state === 'starting') {
+      throw new Error(`Context "${this.contextName}" cannot install plugins while it is starting.`);
+    }
+    if (state === 'started') {
+      throw new Error(`Context "${this.contextName}" cannot install plugins after it has started.`);
+    }
+    if (state === 'stopping') {
+      throw new Error(`Context "${this.contextName}" cannot install plugins while it is stopping.`);
+    }
+    if (state === 'stopped') {
+      throw new Error(`Context "${this.contextName}" cannot install plugins after it has stopped.`);
+    }
     this.plugins.push({ plugin: plugin as AnyPlugin<C>, args });
   }
 

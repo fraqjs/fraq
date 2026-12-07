@@ -109,8 +109,16 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
     let detachParentEvents: (() => void) | undefined;
     if (parent) {
       const parentEventForwarder = <K extends keyof EventMap>(type: K, event: EventMap[K]) => {
-        const predicate = forkOptions?.[type];
-        if (forkOptions && predicate?.(event) !== true) {
+        if (getState() !== 'started') {
+          return;
+        }
+        try {
+          const predicate = forkOptions?.[type];
+          if (forkOptions && predicate?.(event) !== true) {
+            return;
+          }
+        } catch (error) {
+          logger.error(`Error evaluating fork filter for event ${type}`, error);
           return;
         }
         eventBus.emit(type, event);
@@ -144,7 +152,7 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
       eventSources,
     };
   })
-  .builtins<Builtins>(({ logger, rootOptions, parent, systems, getState }) => {
+  .builtins<Builtins>(({ name, logger, rootOptions, parent, systems, getState }) => {
     const router = new Router().setActivationResolver(
       rootOptions?.options?.routing?.activationResolver ??
         parent?.context.routeActivationResolver ??
@@ -157,10 +165,16 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
       },
       client: systems.apiHooks.client,
       on<K extends keyof EventMap>(type: K, handler: (event: EventMap[K]) => void | Promise<void>): () => void {
+        const state = getState();
+        if (state === 'stopping') {
+          throw new Error(`Context "${name}" cannot register event handlers while it is stopping.`);
+        }
+        if (state === 'stopped') {
+          throw new Error(`Context "${name}" cannot register event handlers after it has stopped.`);
+        }
         const wrappedHandler = async (event: EventMap[K]) => {
           try {
-            const state = getState();
-            if (state === 'stopping' || state === 'stopped') {
+            if (getState() !== 'started') {
               return;
             }
             await handler(event);
@@ -203,7 +217,7 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
   .wire(({ context, systems }) => {
     const handleMessage = async ({ self_id, data: message }: EventMap['message_receive']) => {
       try {
-        if (context.state === 'stopping' || context.state === 'stopped') {
+        if (context.state !== 'started') {
           return;
         }
         await context.router.dispatch(context.createSession(self_id, message), message);
@@ -219,6 +233,7 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
     return () => {
       systems.eventBus.off('message_receive', handleMessage);
       systems.detachParentEvents?.();
+      systems.eventBus.all.clear();
     };
   })
   .build();
