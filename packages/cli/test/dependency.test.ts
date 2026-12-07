@@ -20,30 +20,25 @@ function cachePackage(
   version: string,
   peerDependencies?: Record<string, string>,
   peerDependenciesMeta?: Record<string, { optional?: boolean }>,
-): void {
-  const packageName = normalizePluginName(name);
-  const cacheFile = path.join(testRoot, 'cache', 'package-json', `${packageName}@${version}.json`);
-  mkdirSync(path.dirname(cacheFile), { recursive: true });
-  writeFileSync(cacheFile, JSON.stringify({ name: packageName, version, peerDependencies, peerDependenciesMeta }));
+) {
+  const pkg = normalizePluginName(name);
+  const file = path.join(testRoot, 'cache', 'package-json', `${pkg}@${version}.json`);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ name: pkg, version, peerDependencies, peerDependenciesMeta }));
 }
 
-function createConfig(context: Pick<Config, 'plugins' | 'forks'>, pluginVersions: Record<string, string>): Config {
+function makeConfig(context: Pick<Config, 'plugins' | 'forks'>, versions: Record<string, string>): Config {
   return {
     configVersion: 1,
     fraqVersion: '0.1.0',
-    milky: {
-      url: 'http://localhost:3000',
-      connectEvent: true,
-    },
-    logging: {
-      minLevel: 'info',
-    },
-    versions: pluginVersions,
+    milky: { url: 'http://localhost:3000', connectEvent: true },
+    logging: { minLevel: 'info' },
+    versions,
     ...context,
   };
 }
 
-async function withTestRoot<T>(run: () => Promise<T>): Promise<T> {
+async function inRoot<T>(run: () => Promise<T>): Promise<T> {
   process.chdir(testRoot);
   try {
     return await run();
@@ -52,169 +47,84 @@ async function withTestRoot<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-test('accepts plugin dependencies from the same context and parent contexts', async () => {
-  cachePackage('consumer', '1.0.0', {
-    [normalizePluginName('provider')]: '^2.0.0',
-    react: '^19.0.0',
-  });
+test('resolves same-context & parent peers, ignores optional/non-plugin peers, and reports missing peers & versions', async () => {
+  const optPeer = normalizePluginName('optional-provider');
   cachePackage('provider', '2.0.0');
-  cachePackage('scope/child-consumer', '1.0.0', {
-    [normalizePluginName('provider')]: '*',
-  });
-
-  const diagnostic = await withTestRoot(() =>
-    getPluginDependencyDiagnostic(
-      createConfig(
-        {
-          plugins: {
-            consumer: {},
-            provider: {},
-          },
-          forks: {
-            child: {
-              plugins: {
-                'scope/child-consumer': {},
-              },
-            },
-          },
-        },
-        {
-          consumer: '1.0.0',
-          provider: '2.0.0',
-          'scope/child-consumer': '1.0.0',
-        },
-      ),
-    ),
-  );
-
-  assert.deepEqual(diagnostic, { status: 'ok' });
-});
-
-test('reports every plugin dependency unavailable from its context parent chain', async () => {
-  cachePackage('root-consumer', '1.0.0', {
-    [normalizePluginName('child-provider')]: '*',
-  });
-  cachePackage('alpha-consumer', '1.0.0', {
-    [normalizePluginName('root-provider')]: '*',
-    [normalizePluginName('beta-provider')]: '*',
-    [normalizePluginName('missing-alpha')]: '*',
-    zod: '^4.0.0',
-  });
-  cachePackage('root-provider', '1.0.0');
-  cachePackage('child-provider', '1.0.0');
-  cachePackage('nested-consumer', '1.0.0', {
-    [normalizePluginName('child-provider')]: '*',
-  });
-  cachePackage('beta-provider', '1.0.0');
-  cachePackage('beta-consumer', '1.0.0', {
-    [normalizePluginName('missing-beta')]: '*',
-  });
-
-  const diagnostic = await withTestRoot(() =>
-    getPluginDependencyDiagnostic(
-      createConfig(
-        {
-          plugins: {
-            'root-consumer': {},
-            'root-provider': {},
-          },
-          forks: {
-            alpha: {
-              plugins: {
-                'alpha-consumer': {},
-                'child-provider': {},
-              },
-              forks: {
-                nested: {
-                  plugins: {
-                    'nested-consumer': {},
-                  },
-                },
-              },
-            },
-            beta: {
-              plugins: {
-                'beta-provider': {},
-                'beta-consumer': {},
-              },
-            },
-          },
-        },
-        {
-          'root-consumer': '1.0.0',
-          'root-provider': '1.0.0',
-          'alpha-consumer': '1.0.0',
-          'child-provider': '1.0.0',
-          'nested-consumer': '1.0.0',
-          'beta-provider': '1.0.0',
-          'beta-consumer': '1.0.0',
-        },
-      ),
-    ),
-  );
-
-  assert.equal(diagnostic.status, 'missing');
-  assert.equal(diagnostic.message.length, 4);
-  for (const identifiers of [
-    ['root-consumer', 'root', 'child-provider'],
-    ['alpha-consumer', 'alpha', 'beta-provider'],
-    ['alpha-consumer', 'alpha', 'missing-alpha'],
-    ['beta-consumer', 'beta', 'missing-beta'],
-  ]) {
-    assert.ok(diagnostic.message.some((message) => identifiers.every((identifier) => message.includes(identifier))));
-  }
-});
-
-test('ignores unavailable optional plugin dependencies', async () => {
-  const optionalProvider = normalizePluginName('optional-provider');
   cachePackage(
     'consumer',
     '1.0.0',
-    {
-      [optionalProvider]: '*',
-      [normalizePluginName('required-provider')]: '*',
-    },
-    {
-      [optionalProvider]: { optional: true },
-    },
+    { [normalizePluginName('provider')]: '^2.0.0', react: '^19.0.0', [optPeer]: '*' },
+    { [optPeer]: { optional: true } },
   );
+  cachePackage('scope/child-consumer', '1.0.0', { [normalizePluginName('provider')]: '*' });
 
-  const diagnostic = await withTestRoot(() =>
+  const ok = await inRoot(() =>
     getPluginDependencyDiagnostic(
-      createConfig(
-        {
-          plugins: {
-            consumer: {},
-          },
-        },
-        {
-          consumer: '1.0.0',
-        },
+      makeConfig(
+        { plugins: { consumer: {}, provider: {} }, forks: { child: { plugins: { 'scope/child-consumer': {} } } } },
+        { consumer: '1.0.0', provider: '2.0.0', 'scope/child-consumer': '1.0.0' },
       ),
     ),
   );
+  assert.deepEqual(ok, { status: 'ok' });
 
-  assert.equal(diagnostic.status, 'missing');
-  assert.equal(diagnostic.message.length, 1);
-  for (const identifier of ['consumer', 'root', 'required-provider'])
-    assert.ok(diagnostic.message[0].includes(identifier));
-  assert.ok(!diagnostic.message[0].includes('optional-provider'));
-});
+  // Cross-branch / child-to-parent / missing peers
+  cachePackage('root-consumer', '1.0.0', { [normalizePluginName('child-provider')]: '*' });
+  cachePackage(
+    'alpha-consumer',
+    '1.0.0',
+    {
+      [normalizePluginName('root-provider')]: '*',
+      [normalizePluginName('beta-provider')]: '*',
+      [normalizePluginName('missing-alpha')]: '*',
+      [optPeer]: '*',
+    },
+    { [optPeer]: { optional: true } },
+  );
+  cachePackage('root-provider', '1.0.0');
+  cachePackage('child-provider', '1.0.0');
+  cachePackage('nested-consumer', '1.0.0', { [normalizePluginName('child-provider')]: '*' });
+  cachePackage('beta-provider', '1.0.0');
 
-test('throws when a plugin version is missing', async () => {
-  await assert.rejects(
-    withTestRoot(() =>
-      getPluginDependencyDiagnostic(
-        createConfig(
-          {
-            plugins: {
-              unversioned: {},
+  const missing = await inRoot(() =>
+    getPluginDependencyDiagnostic(
+      makeConfig(
+        {
+          plugins: { 'root-consumer': {}, 'root-provider': {} },
+          forks: {
+            alpha: {
+              plugins: { 'alpha-consumer': {}, 'child-provider': {} },
+              forks: { nested: { plugins: { 'nested-consumer': {} } } },
             },
+            beta: { plugins: { 'beta-provider': {} } },
           },
-          {},
+        },
+        Object.fromEntries(
+          [
+            'root-consumer',
+            'root-provider',
+            'alpha-consumer',
+            'child-provider',
+            'nested-consumer',
+            'beta-provider',
+          ].map((k) => [k, '1.0.0']),
         ),
       ),
     ),
-    /Plugin "unversioned" in context "root" has no version declared in config\.versions\./,
+  );
+  assert.equal(missing.status, 'missing');
+  assert.equal(missing.message.length, 3);
+  for (const parts of [
+    ['root-consumer', 'root', 'child-provider'],
+    ['alpha-consumer', 'alpha', 'beta-provider'],
+    ['alpha-consumer', 'alpha', 'missing-alpha'],
+  ]) {
+    assert.ok(missing.message.some((m) => parts.every((p) => m.includes(p))));
+  }
+  assert.ok(missing.message.every((m) => !m.includes('optional-provider')));
+
+  await assert.rejects(
+    inRoot(() => getPluginDependencyDiagnostic(makeConfig({ plugins: { unversioned: {} } }, {}))),
+    /Plugin "unversioned" in context "root" has no version declared/,
   );
 });

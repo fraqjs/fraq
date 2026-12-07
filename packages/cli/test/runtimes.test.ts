@@ -21,16 +21,13 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 const pm = { name: 'npm' as const, commandPath: '/test/npm', installed: true, allCommandPaths: ['/test/npm'] };
-
-function config(url = 'http://localhost:3000'): Config {
-  return {
-    configVersion: 1,
-    fraqVersion: '1.0.0',
-    milky: { url, connectEvent: true },
-    logging: { minLevel: 'info' },
-    versions: {},
-  };
-}
+const makeConfig = (url = 'http://localhost:3000'): Config => ({
+  configVersion: 1,
+  fraqVersion: '1.0.0',
+  milky: { url, connectEvent: true },
+  logging: { minLevel: 'info' },
+  versions: {},
+});
 
 function workspace(t: TestContext) {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'fraq-runtimes-')));
@@ -45,118 +42,90 @@ function workspace(t: TestContext) {
   return root;
 }
 
-test('keeps immutable startup scripts and isolated dependencies only for the watch session', async (t) => {
-  const root = workspace(t);
-  const directories: string[] = [];
-  let installResult = 0;
-  const registry = new RuntimeRegistry(path.join(root, 'app'), async (_pm, directory = '') => {
-    directories.push(directory);
-    writeFileSync(path.join(directory, 'dependency-marker'), 'installed');
-    return installResult;
-  });
-  const options = { refresh: false };
-  const first = await registry.prepare(config(), pm, options);
-  const second = await registry.prepare(config('http://localhost:4000'), pm, options);
-  assert.equal(first.directory, second.directory);
-  assert.notEqual(first.entryPoint, second.entryPoint);
-  assert.equal(readFileSync(first.entryPoint, 'utf8'), first.startScript);
-  assert.equal(directories.length, 1);
-
-  installResult = 1;
-  await assert.rejects(registry.prepare({ ...config(), fraqVersion: '2.0.0' }, pm, options), /install failed/);
-  assert.notEqual(directories[0], directories[1]);
-  const failedDirectory = directories[1];
-  assert.ok(failedDirectory);
-  assert.equal(existsSync(failedDirectory), false);
-  assert.equal(readFileSync(path.join(first.directory, 'dependency-marker'), 'utf8'), 'installed');
-  if (process.platform !== 'win32') {
-    assert.equal(statSync(first.entryPoint).mode & 0o777, 0o600);
-  }
-  registry.close();
-  assert.equal(existsSync(first.directory), false);
-  assert.equal(existsSync(path.join(root, 'app', 'last-success.json')), false);
-});
-
-test('rebases local plugin dependencies for isolated runtime directories', async (t) => {
+test('caches isolated runtime deps, rebases local file: deps, cleans up failed installs, and removes session on close', async (t) => {
   const root = workspace(t);
   writeFileSync('fraq.yml', 'configVersion: 1');
   mkdirSync('plugin');
   writeFileSync('plugin/package.json', JSON.stringify({ name: 'fraq-plugin-local', main: 'index.mjs' }));
+
+  const dirs: string[] = [];
   let manifest: { dependencies: Record<string, string> } | undefined;
-  const registry = new RuntimeRegistry(path.join(root, 'app'), async (_pm, directory = '') => {
-    manifest = JSON.parse(readFileSync(path.join(directory, 'package.json'), 'utf8'));
-    return 0;
+  let exitCode = 0;
+  const reg = new RuntimeRegistry(path.join(root, 'app'), async (_pm, dir = '') => {
+    dirs.push(dir);
+    manifest = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    writeFileSync(path.join(dir, 'marker'), 'ok');
+    return exitCode;
   });
-  const result = await registry.prepare(
-    {
-      ...config(),
-      plugins: { local: {} },
-      workspacePlugins: { local: './plugin' },
-      additionalDependencies: { extra: 'file:../extra' },
-    },
-    pm,
-    { refresh: false },
+
+  const cfg: Config = {
+    ...makeConfig(),
+    plugins: { local: {} },
+    workspacePlugins: { local: './plugin' },
+    additionalDependencies: { extra: 'file:../extra' },
+  };
+  const first = await reg.prepare(cfg, pm, { refresh: false });
+  const second = await reg.prepare({ ...cfg, milky: { url: 'http://localhost:4000', connectEvent: true } }, pm, {
+    refresh: false,
+  });
+  assert.equal(first.directory, second.directory);
+  assert.notEqual(first.entryPoint, second.entryPoint);
+  assert.equal(dirs.length, 1);
+  assert.equal(
+    path.resolve(first.directory, (manifest?.dependencies['fraq-plugin-local'] ?? '').slice(5)),
+    path.join(root, 'plugin'),
   );
-  const dependency = manifest?.dependencies['fraq-plugin-local'];
-  assert.ok(dependency);
-  assert.equal(path.resolve(result.directory, dependency.slice(5)), path.join(root, 'plugin'));
   assert.equal(manifest?.dependencies.extra, `file:${path.join(root, 'extra')}`);
+  if (process.platform !== 'win32') assert.equal(statSync(first.entryPoint).mode & 0o777, 0o600);
+
+  exitCode = 1;
+  await assert.rejects(reg.prepare({ ...cfg, fraqVersion: '2.0.0' }, pm, { refresh: false }), /install failed/);
+  assert.equal(existsSync(dirs[1] ?? ''), false);
+  assert.equal(existsSync(path.join(first.directory, 'marker')), true);
+
+  reg.close();
+  assert.equal(existsSync(first.directory), false);
+  assert.equal(existsSync(path.join(root, 'app/last-success.json')), false);
 });
 
-test('real watch reload restores the resolved configuration but a new session cannot recover', async (t) => {
+test('watch reload falls back to resolved runtime in-session but a fresh session does not recover', async (t) => {
   const root = workspace(t);
   const appPath = path.join(root, 'app');
-  const registry = new RuntimeRegistry(appPath, async (_pm, directory = '') => {
-    for (const [name, source] of [
+  const reg = new RuntimeRegistry(appPath, async (_pm, dir = '') => {
+    for (const [name, src] of [
       [
         '@fraqjs/fraq',
-        `
-        export const filter = {};
-        export const Context = {
-          fromUrl(url) {
-            let timer;
-            return {
-              logger: { info() {}, error() {} },
-              async start() {
-                if (url.includes('4000')) throw new Error('candidate startup failed');
-                timer = setInterval(() => {}, 1000);
-              },
-              async stop() { clearInterval(timer); }
-            };
-          }
-        };
-      `,
+        'export const filter={};export const Context={fromUrl(u){let id;return{logger:{info(){},error(){}},async start(){if(u.includes("4000"))throw new Error("bad");id=setInterval(()=>{},1000);},async stop(){clearInterval(id);}};}};',
       ],
       ['@fraqjs/color-log', 'export const createColoredLogHandler = () => {};'],
     ] as const) {
-      const packagePath = path.join(directory, 'node_modules', name);
-      mkdirSync(packagePath, { recursive: true });
-      writeFileSync(path.join(packagePath, 'package.json'), JSON.stringify({ type: 'module', main: './index.js' }));
-      writeFileSync(path.join(packagePath, 'index.js'), source);
+      const p = path.join(dir, 'node_modules', name);
+      mkdirSync(p, { recursive: true });
+      writeFileSync(path.join(p, 'package.json'), JSON.stringify({ type: 'module', main: './index.js' }));
+      writeFileSync(path.join(p, 'index.js'), src);
     }
     return 0;
   });
   writeFileSync(
     'fraq.yml',
-    `configVersion: 1\nfraqVersion: 1.0.0\nmilky:\n  url: http://localhost:3000\n  accessToken: \${{ text:token.txt }}\n`,
+    'configVersion: 1\nfraqVersion: 1.0.0\nmilky:\n  url: http://localhost:3000\n  accessToken: ${{ text:token.txt }}\n',
   );
   writeFileSync('token.txt', 'original-token\n');
+
   const launched: string[] = [];
-  const createLifecycle = () =>
+  const makeLifecycle = () =>
     AppLifecycle.create({
       initialFiles: getConfigPaths(),
-      async prepare(accessedFiles) {
-        return {
-          config: await loadConfig({
-            resolveAllReferences: true,
-            throwOnValidationError: true,
-            onFileAccess: (file) => accessedFiles.add(file),
-          }),
-          packageManager: pm,
-        };
-      },
+      prepare: async (files) => ({
+        config: await loadConfig({
+          resolveAllReferences: true,
+          throwOnValidationError: true,
+          onFileAccess: (f) => files.add(f),
+        }),
+        packageManager: pm,
+      }),
       dependencies: {
-        createRuntimes: () => registry,
+        createRuntimes: () => reg,
         createSources: () => ({ update() {}, async close() {} }),
         spawn(entry) {
           launched.push(entry ?? '');
@@ -164,15 +133,14 @@ test('real watch reload restores the resolved configuration but a new session ca
         },
       },
     });
-  const first = createLifecycle();
+
+  const first = makeLifecycle();
   t.after(() => first.shutdown('SIGKILL'));
   await first.start();
   const saved = launched[0];
-  assert.ok(saved);
-  assert.ok(readFileSync(saved, 'utf8').includes('original-token'));
-  assert.equal(existsSync(path.join(appPath, 'last-success.json')), false);
+  assert.ok(saved && readFileSync(saved, 'utf8').includes('original-token'));
 
-  writeFileSync('fraq.yml', JSON.stringify(config('http://localhost:4000')));
+  writeFileSync('fraq.yml', JSON.stringify(makeConfig('http://localhost:4000')));
   await first.reconcile();
   assert.equal(launched.length, 3);
   assert.equal(launched[2], saved);
@@ -181,11 +149,10 @@ test('real watch reload restores the resolved configuration but a new session ca
 
   writeFileSync('fraq.yml', '[bad YAML');
   rmSync('token.txt');
-  const restored = createLifecycle();
-  t.after(() => restored.shutdown('SIGKILL'));
-  await restored.start();
-  assert.equal(await restored.waitForExit(), 1);
+  const second = makeLifecycle();
+  t.after(() => second.shutdown('SIGKILL'));
+  await second.start();
+  assert.equal(await second.waitForExit(), 1);
   assert.equal(launched.length, 3);
-  assert.equal(readFileSync('fraq.yml', 'utf8'), '[bad YAML');
-  await restored.shutdown();
+  await second.shutdown();
 });

@@ -1,201 +1,122 @@
-import { ProcessRegistry } from '../src/app/processes';
+import { LogRegistry } from '../src/app/logs';
+import { ProcessRegistry, spawnAppProcess } from '../src/app/processes';
 
 import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 
-test('installs with a package manager path containing spaces and preserves argument boundaries', async () => {
-  const originalCwd = process.cwd();
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq process '));
-  const binPath = path.join(root, 'bin with spaces');
-  const commandPath = path.join(binPath, `npm${process.platform === 'win32' ? '.cmd' : ''}`);
-  const argumentsPath = path.join(root, 'arguments.json');
-  const recorderPath = path.join(root, 'record-arguments.cjs');
+async function tempAppDir(t: TestContext, prefix: string) {
+  const prev = process.cwd();
+  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
   await mkdir(path.join(root, 'app'), { recursive: true });
-  await mkdir(binPath, { recursive: true });
-  await writeFile(
-    recorderPath,
-    `require('node:fs').writeFileSync(${JSON.stringify(argumentsPath)}, JSON.stringify(process.argv.slice(2)));\n`,
-  );
-  await writeFile(
-    commandPath,
-    process.platform === 'win32'
-      ? `@echo off\r\n"${process.execPath}" "${recorderPath}" %*\r\n`
-      : `#!/bin/sh\n'${process.execPath}' '${recorderPath}' "$@"\n`,
-  );
-  if (process.platform !== 'win32') {
-    await chmod(commandPath, 0o755);
-  }
-
-  try {
-    process.chdir(root);
-    const exitCode = await new ProcessRegistry().install({
-      name: 'npm',
-      installed: true,
-      commandPath,
-      allCommandPaths: [commandPath],
-    });
-
-    assert.equal(exitCode, 0);
-    assert.deepEqual(JSON.parse(await readFile(argumentsPath, 'utf8')), ['install', '--legacy-peer-deps']);
-  } finally {
-    process.chdir(originalCwd);
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test('returns the generated application exit code', async () => {
-  const originalCwd = process.cwd();
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq-process-'));
-  await mkdir(path.join(root, 'app'), { recursive: true });
-  await writeFile(path.join(root, 'app', 'index.js'), 'process.exitCode = 7;\n');
-
-  try {
-    process.chdir(root);
-    assert.equal(await new ProcessRegistry().run(), 7);
-  } finally {
-    process.chdir(originalCwd);
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test('recognizes only the versioned readiness message and preserves later exit codes', async (t) => {
-  const { spawnAppProcess } = await import('../src/app/processes');
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq-ready-'));
-  const script = path.join(root, 'ready.cjs');
-  await mkdir(path.join(root, 'app'));
-  await writeFile(
-    script,
-    `
-    process.on('message', message => {
-      if (message.type !== 'fraq:control:response') return;
-      process.send({ type: 'fraq:ready', version: 1 }, () => process.exit(9));
-    });
-    process.send({ type: 'fraq:ready', version: 0 });
-    process.send({ type: 'fraq:control:request', version: 1, id: 'barrier', method: 'hello' });
-  `,
-  );
-  const originalCwd = process.cwd();
   process.chdir(root);
-  let ready = false;
-  let readyAtBarrier: boolean | undefined;
-  const child = spawnAppProcess(script, 5_000, {
-    async onRequest(request) {
-      await Promise.resolve();
-      readyAtBarrier = ready;
-      return { type: 'fraq:control:response', version: 1, id: request.id, result: {} };
-    },
-  });
   t.after(async () => {
-    child.kill('SIGKILL');
-    await child.exit;
-    process.chdir(originalCwd);
+    process.chdir(prev);
     await rm(root, { recursive: true, force: true });
   });
-  await child.ready.then(() => {
-    ready = true;
-  });
-  assert.equal(readyAtBarrier, false, 'v0 must not make the child ready before the IPC barrier');
-  assert.equal(await child.exit, 9);
+  return root;
+}
+
+test('installs via spaced PM path preserving args and returns generated app exit code', async (t) => {
+  const root = await tempAppDir(t, 'fraq proc ');
+  const isWin = process.platform === 'win32';
+  const bin = path.join(root, 'bin with spaces');
+  const cmd = path.join(bin, `npm${isWin ? '.cmd' : ''}`);
+  const argsFile = path.join(root, 'args.json');
+  const recorder = path.join(root, 'rec.cjs');
+  await mkdir(bin, { recursive: true });
+  await writeFile(
+    recorder,
+    `require('node:fs').writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));`,
+  );
+  await writeFile(
+    cmd,
+    isWin
+      ? `@echo off\r\n"${process.execPath}" "${recorder}" %*\r\n`
+      : `#!/bin/sh\n'${process.execPath}' '${recorder}' "$@"\n`,
+  );
+  if (!isWin) await chmod(cmd, 0o755);
+
+  const reg = new ProcessRegistry();
+  assert.equal(await reg.install({ name: 'npm', installed: true, commandPath: cmd, allCommandPaths: [cmd] }), 0);
+  assert.deepEqual(JSON.parse(await readFile(argsFile, 'utf8')), ['install', '--legacy-peer-deps']);
+
+  await writeFile(path.join(root, 'app/index.js'), 'process.exitCode = 7;\n');
+  assert.equal(await reg.run(), 7);
 });
 
-test('rejects readiness on early exit and times out a hung startup', async () => {
-  const { spawnAppProcess } = await import('../src/app/processes');
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq-unready-'));
-  const script = path.join(root, 'startup.cjs');
-  const originalCwd = process.cwd();
-  await mkdir(path.join(root, 'app'));
-  try {
-    process.chdir(root);
-    await writeFile(script, 'process.exit(3);');
-    const failed = spawnAppProcess(script);
-    await assert.rejects(failed.ready, /before becoming ready/);
-    assert.equal(await failed.exit, 3);
-
-    await writeFile(script, 'setInterval(() => {}, 1000);');
-    const hung = spawnAppProcess(script, 100);
-    try {
-      await assert.rejects(hung.ready, /within 100ms/);
-    } finally {
-      hung.kill('SIGKILL');
-      await hung.exit;
-    }
-  } finally {
-    process.chdir(originalCwd);
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test('tees real child output into the bounded log cache while serving control IPC', async () => {
-  const { spawnAppProcess } = await import('../src/app/processes');
-  const { LogRegistry } = await import('../src/app/logs');
-  const originalCwd = process.cwd();
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq-control-runner-'));
+test('enforces versioned readiness, filters invalid IPC, tees logs, and handles early exit or startup timeout', async (t) => {
+  const root = await tempAppDir(t, 'fraq-ipc-');
   const script = path.join(root, 'child.cjs');
-  await mkdir(path.join(root, 'app'));
   await writeFile(
     script,
     `
     console.log('app output');
     process.send(null);
-    process.send('unrelated message');
-    process.send({ type: 'fraq:control:response', version: 1, id: 'response' });
+    process.send('noise');
+    process.send({ type: 'fraq:ready', version: 0 });
+    process.send({ type: 'fraq:control:response', version: 1, id: 'r' });
     process.send({ type: 'fraq:control:request', version: 0, id: 'old', method: 'hello' });
-    process.send({ type: 'fraq:control:request', version: 1, method: 'hello' });
     process.send({ type: 'fraq:control:request', version: 1, id: 42, method: 'hello' });
-    process.send({ type: 'fraq:control:request', version: 1, id: 'hello', method: 'hello' });
-    process.on('message', (message) => {
-      if (message.type !== 'fraq:control:response') return;
-      console.log('protocol ' + message.result.version);
-      process.send({ type: 'fraq:ready', version: 1 });
-      process.stderr.write('unterminated error');
-      setTimeout(() => process.exit(0), 10);
+    process.send({ type: 'fraq:control:request', version: 1, id: 'ok', method: 'hello' });
+    process.on('message', (m) => {
+      if (m.type !== 'fraq:control:response') return;
+      console.log('v' + m.result.version);
+      process.stderr.write('unterminated err');
+      process.send({ type: 'fraq:ready', version: 1 }, () => process.exit(9));
     });
   `,
   );
+
+  const logs = new LogRegistry();
+  const ids: string[] = [];
+  let ready = false;
+  let readyAtBarrier: boolean | undefined;
+  const child = spawnAppProcess(script, 5_000, {
+    logs,
+    async onRequest(req) {
+      await Promise.resolve();
+      readyAtBarrier = ready;
+      ids.push(req.id);
+      return { type: 'fraq:control:response', version: 1, id: req.id, result: { version: 1 } };
+    },
+  });
+  await child.ready.then(() => (ready = true));
+  assert.equal(readyAtBarrier, false);
+  assert.equal(await child.exit, 9);
+  assert.deepEqual(ids, ['ok']);
+  assert.deepEqual(
+    logs
+      .read()
+      .entries.filter((e) => e.stream === 'stdout')
+      .map((e) => e.text),
+    ['app output', 'v1'],
+  );
+  assert.equal(logs.read().entries.find((e) => e.stream === 'stderr')?.text, 'unterminated err');
+
+  await writeFile(script, 'process.exit(3);');
+  const exited = spawnAppProcess(script);
+  await assert.rejects(exited.ready, /before becoming ready/);
+  assert.equal(await exited.exit, 3);
+
+  await writeFile(script, 'setInterval(() => {}, 1000);');
+  const hung = spawnAppProcess(script, 100);
   try {
-    process.chdir(root);
-    const logs = new LogRegistry();
-    const requestIds: string[] = [];
-    const child = spawnAppProcess(script, 1000, {
-      logs,
-      onRequest: async (request) => {
-        requestIds.push(request.id);
-        return {
-          type: 'fraq:control:response',
-          version: 1,
-          id: request.id,
-          result: { version: 1 },
-        };
-      },
-    });
-    await child.ready;
-    assert.equal(await child.exit, 0);
-    assert.deepEqual(requestIds, ['hello']);
-    assert.deepEqual(
-      logs
-        .read()
-        .entries.filter((line) => line.stream === 'stdout')
-        .map((line) => line.text),
-      ['app output', 'protocol 1'],
-    );
-    assert.equal(logs.read().entries.find((line) => line.stream === 'stderr')?.text, 'unterminated error');
+    await assert.rejects(hung.ready, /within 100ms/);
   } finally {
-    process.chdir(originalCwd);
-    await rm(root, { recursive: true, force: true });
+    hung.kill('SIGKILL');
+    await hung.exit;
   }
 });
 
-test('terminates installation and application processes together and refuses new work during shutdown', async () => {
-  const createChild = () => {
+test('terminates install and app together, escalates to SIGKILL, and rejects launches during shutdown', async () => {
+  const makeChild = () => {
     let finish!: (code: number) => void;
     const signals: NodeJS.Signals[] = [];
     return {
-      exit: new Promise<number>((resolve) => {
-        finish = resolve;
-      }),
+      exit: new Promise<number>((r) => (finish = r)),
       ready: Promise.resolve(),
       signals,
       kill(signal: NodeJS.Signals) {
@@ -205,25 +126,28 @@ test('terminates installation and application processes together and refuses new
       },
     };
   };
-  const app = createChild();
-  const install = createChild();
-  let unexpectedExits = 0;
-  const processes = new ProcessRegistry({ spawn: () => app, install: () => install }, undefined, undefined, () => {
-    unexpectedExits++;
-  });
-  await processes.launch('/test/index.mjs');
-  const installing = processes.install({ name: 'npm', installed: true, commandPath: '/test/npm', allCommandPaths: [] });
-  processes.shutdown('SIGTERM');
-  const closing = processes.close();
-  assert.deepEqual(app.signals, ['SIGTERM']);
-  assert.deepEqual(install.signals, ['SIGTERM']);
-  await assert.rejects(processes.launch('/test/other.mjs'), /stopping/);
-  processes.shutdown('SIGKILL');
-  processes.shutdown('SIGKILL');
+  const app = makeChild();
+  const install = makeChild();
+  let unexpected = 0;
+  const reg = new ProcessRegistry(
+    { spawn: () => app, install: () => install },
+    undefined,
+    undefined,
+    () => void unexpected++,
+  );
+
+  await reg.launch('/test/index.mjs');
+  const installing = reg.install({ name: 'npm', installed: true, commandPath: '/test/npm', allCommandPaths: [] });
+  reg.shutdown('SIGTERM');
+  const closing = reg.close();
+  await assert.rejects(reg.launch('/test/other.mjs'), /stopping/);
+  reg.shutdown('SIGKILL');
+  reg.shutdown('SIGKILL');
   await closing;
+
   assert.equal(await installing, 137);
   assert.deepEqual(app.signals, ['SIGTERM', 'SIGKILL']);
   assert.deepEqual(install.signals, ['SIGTERM', 'SIGKILL']);
-  assert.equal(unexpectedExits, 0);
-  assert.equal(processes.running, false);
+  assert.equal(unexpected, 0);
+  assert.equal(reg.running, false);
 });

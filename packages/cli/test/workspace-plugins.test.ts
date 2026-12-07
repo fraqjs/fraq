@@ -20,173 +20,99 @@ after(() => {
   rmSync(testRoot, { recursive: true, force: true });
 });
 
-function createConfig(options: Partial<Config> = {}): Config {
-  return {
-    configVersion: 1,
-    fraqVersion: '1.0.0',
-    milky: {
-      url: 'http://localhost:3000',
-      connectEvent: true,
-    },
-    logging: {
-      minLevel: 'info',
-    },
-    versions: {},
-    ...options,
-  };
+const makeConfig = (options: Partial<Config> = {}): Config => ({
+  configVersion: 1,
+  fraqVersion: '1.0.0',
+  milky: { url: 'http://localhost:3000', connectEvent: true },
+  logging: { minLevel: 'info' },
+  versions: {},
+  ...options,
+});
+
+function writePkg(root: string, dir: string, pkg: Record<string, unknown>) {
+  const full = path.join(root, dir);
+  mkdirSync(full, { recursive: true });
+  writeFileSync(path.join(full, 'package.json'), JSON.stringify(pkg));
+  return full;
 }
 
-function createFixture(): string {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'fixture-'));
-  writeFileSync(path.join(fixturePath, 'fraq.yml'), '{}\n');
-  return fixturePath;
-}
-
-function writePluginPackage(fixturePath: string, directory: string, packageJson: Record<string, unknown>): string {
-  const pluginPath = path.join(fixturePath, directory);
-  mkdirSync(pluginPath, { recursive: true });
-  writeFileSync(path.join(pluginPath, 'package.json'), JSON.stringify(packageJson));
-  return pluginPath;
-}
-
-test('accepts workspace plugin paths in the configuration schema', () => {
-  const result = ConfigV1.safeParse({
+test('trims workspace paths, installs via file:, and excludes workspace plugins from version lock', async () => {
+  const parsed = ConfigV1.safeParse({
     configVersion: 1,
     fraqVersion: '1.0.0',
     milky: { url: 'http://localhost:3000' },
-    workspacePlugins: {
-      local: ' ../plugin-local ',
-    },
+    workspacePlugins: { local: ' ../plugin-local ' },
   });
+  assert.ok(parsed.success && parsed.data.workspacePlugins?.local === '../plugin-local');
 
-  assert.equal(result.success, true);
-  if (result.success) {
-    assert.deepEqual(result.data.workspacePlugins, { local: '../plugin-local' });
-  }
-});
+  const dir = mkdtempSync(path.join(testRoot, 'install-'));
+  writeFileSync(path.join(dir, 'fraq.yml'), '{}\n');
+  process.chdir(dir);
 
-test('installs workspace plugins from local paths instead of npm versions', () => {
-  const fixturePath = createFixture();
-  process.chdir(fixturePath);
-
-  const packageJson = generateAppPackageJson(
-    createConfig({
-      versions: {
-        local: '9.9.9',
-        remote: '1.2.3',
-      },
-      workspacePlugins: {
-        local: 'plugins/local',
-      },
-    }),
-  );
-
-  assert.equal(packageJson.dependencies[normalizePluginName('local')], 'file:../plugins/local');
-  assert.equal(packageJson.dependencies[normalizePluginName('remote')], '1.2.3');
-});
-
-test('excludes workspace plugins from version completion and lock output', async () => {
-  const config = createConfig({
-    plugins: {
-      local: {},
-      remote: {},
-    },
-    workspacePlugins: {
-      local: '../plugin-local',
-    },
-  });
-
-  assert.deepEqual(checkVersionsCompleteness(config, {}), {
-    status: 'missing',
-    missingPlugins: ['remote'],
-  });
-  assert.deepEqual(await completeAndSyncVersions(config, { local: '9.9.9', remote: '1.2.3' }), {
-    remote: '1.2.3',
-  });
-});
-
-test('reads workspace package metadata for plugin dependency diagnostics', async () => {
-  const fixturePath = createFixture();
-  process.chdir(fixturePath);
-  writePluginPackage(fixturePath, 'plugins/consumer', {
-    name: normalizePluginName('consumer'),
-    peerDependencies: {
-      [normalizePluginName('provider')]: 'workspace:^',
-    },
-  });
-  const providerPackageName = normalizePluginName('provider');
-  const providerCachePath = path.join(fixturePath, 'cache', 'package-json');
-  mkdirSync(providerCachePath, { recursive: true });
-  writeFileSync(
-    path.join(providerCachePath, `${providerPackageName}@1.0.0.json`),
-    JSON.stringify({ name: providerPackageName, version: '1.0.0' }),
-  );
-
-  const accessedFiles = new Set<string>();
-  const diagnostic = await getPluginDependencyDiagnostic(
-    createConfig({
-      plugins: {
-        consumer: {},
-        provider: {},
-      },
-      versions: {
-        provider: '1.0.0',
-      },
-      workspacePlugins: {
-        consumer: 'plugins/consumer',
-      },
-    }),
-    {
-      onFileAccess: (filePath) => accessedFiles.add(filePath),
-    },
-  );
-
-  assert.deepEqual(diagnostic, { status: 'ok' });
-  assert.deepEqual(accessedFiles, new Set([path.resolve('plugins/consumer/package.json')]));
-});
-
-test('resolves and imports the effective published entry point for watch mode', async (t) => {
-  const fixturePath = createFixture();
-  process.chdir(fixturePath);
-  writePluginPackage(fixturePath, 'plugins/local', {
-    name: normalizePluginName('local'),
-    main: 'src/index.ts',
-    publishConfig: {
-      main: 'dist/index.mjs',
-    },
-  });
-
-  const config = createConfig({
-    plugins: { local: {} },
+  const cfg = makeConfig({
+    plugins: { local: {}, remote: {} },
+    versions: { local: '9.9.9', remote: '1.2.3' },
     workspacePlugins: { local: 'plugins/local' },
   });
-  assert.equal(
-    getWorkspacePluginEntryPoint(config, 'local', normalizePluginName('local')),
-    path.resolve('plugins/local/dist/index.mjs'),
-  );
-  const directory = path.resolve('plugins/local');
-  mkdirSync(path.join(directory, 'dist'));
-  mkdirSync(path.join(directory, 'src'));
-  writeFileSync(path.join(directory, 'src/index.ts'), 'export default { name: "wrong-source-entry" };');
-  writeFileSync(path.join(directory, 'dist/index.mjs'), 'export default { name: "published-entry" };');
-  const result = await runGeneratedApp(t, config, { modules: { [normalizePluginName('local')]: directory } });
-  assert.deepEqual(result.plugins, ['published-entry']);
+  const deps = generateAppPackageJson(cfg).dependencies;
+  assert.equal(deps[normalizePluginName('local')], 'file:../plugins/local');
+  assert.equal(deps[normalizePluginName('remote')], '1.2.3');
+  assert.deepEqual(checkVersionsCompleteness(cfg, {}), { status: 'missing', missingPlugins: ['remote'] });
+  assert.deepEqual(await completeAndSyncVersions(cfg, { local: '9.9.9', remote: '1.2.3' }), { remote: '1.2.3' });
 });
 
-test('rejects a workspace package whose name does not match the plugin name', async () => {
-  const fixturePath = createFixture();
-  process.chdir(fixturePath);
-  writePluginPackage(fixturePath, 'plugins/local', {
-    name: 'unexpected-package-name',
-  });
+test('reads workspace peer metadata, rejects name mismatches, and resolves publishConfig entry for watch', async (t) => {
+  const dir = mkdtempSync(path.join(testRoot, 'meta-'));
+  writeFileSync(path.join(dir, 'fraq.yml'), '{}\n');
+  process.chdir(dir);
 
-  await assert.rejects(
-    getPluginDependencyDiagnostic(
-      createConfig({
-        plugins: { local: {} },
-        workspacePlugins: { local: 'plugins/local' },
-      }),
-    ),
-    /Workspace plugin "local" must use package name "fraq-plugin-local"/,
+  writePkg(dir, 'plugins/consumer', {
+    name: normalizePluginName('consumer'),
+    peerDependencies: { [normalizePluginName('provider')]: 'workspace:^' },
+  });
+  const provPkg = normalizePluginName('provider');
+  mkdirSync(path.join(dir, 'cache/package-json'), { recursive: true });
+  writeFileSync(
+    path.join(dir, `cache/package-json/${provPkg}@1.0.0.json`),
+    JSON.stringify({ name: provPkg, version: '1.0.0' }),
   );
+
+  const accessed = new Set<string>();
+  const diag = await getPluginDependencyDiagnostic(
+    makeConfig({
+      plugins: { consumer: {}, provider: {} },
+      versions: { provider: '1.0.0' },
+      workspacePlugins: { consumer: 'plugins/consumer' },
+    }),
+    { onFileAccess: (f) => accessed.add(f) },
+  );
+  assert.deepEqual(diag, { status: 'ok' });
+  assert.deepEqual(accessed, new Set([path.resolve('plugins/consumer/package.json')]));
+
+  // Mismatched package name
+  writePkg(dir, 'plugins/bad', { name: 'unexpected-package-name' });
+  await assert.rejects(
+    getPluginDependencyDiagnostic(makeConfig({ plugins: { bad: {} }, workspacePlugins: { bad: 'plugins/bad' } })),
+    /Workspace plugin "bad" must use package name "fraq-plugin-bad"/,
+  );
+
+  // Published entry resolution & generated app import
+  const localDir = writePkg(dir, 'plugins/local', {
+    name: normalizePluginName('local'),
+    main: 'src/index.ts',
+    publishConfig: { main: 'dist/index.mjs' },
+  });
+  mkdirSync(path.join(localDir, 'dist'));
+  mkdirSync(path.join(localDir, 'src'));
+  writeFileSync(path.join(localDir, 'src/index.ts'), 'export default { name: "wrong" };');
+  writeFileSync(path.join(localDir, 'dist/index.mjs'), 'export default { name: "published" };');
+  const localCfg = makeConfig({ plugins: { local: {} }, workspacePlugins: { local: 'plugins/local' } });
+  assert.equal(
+    getWorkspacePluginEntryPoint(localCfg, 'local', normalizePluginName('local')),
+    path.resolve('plugins/local/dist/index.mjs'),
+  );
+  const res = await runGeneratedApp(t, localCfg, {
+    modules: { [normalizePluginName('local')]: path.resolve('plugins/local') },
+  });
+  assert.deepEqual(res.plugins, ['published']);
 });

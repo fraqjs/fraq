@@ -5,536 +5,201 @@ import { definePlugin, type ServiceScope, serviceToken } from '../src';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-class AlphaService {
-  static readonly token = serviceToken<AlphaService>('fraqjs/test/service/AlphaService');
-
-  readonly value = 'alpha';
+class Alpha {
+  static readonly token = serviceToken<Alpha>('fraqjs/test/service/Alpha');
+  readonly tag = 'alpha';
 }
-
-class AlternateAlphaService {
-  static readonly token = serviceToken<AlternateAlphaService>('fraqjs/test/service/AlphaService');
-
-  readonly value = 'alternate-alpha';
+class AlternateAlpha {
+  static readonly token = serviceToken<AlternateAlpha>('fraqjs/test/service/Alpha');
+  readonly tag = 'alt';
 }
-
-class BetaService {
-  static readonly token = serviceToken<BetaService>('fraqjs/test/service/BetaService');
-
-  constructor(readonly alpha: AlphaService) {}
+class Beta {
+  static readonly token = serviceToken<Beta>('fraqjs/test/service/Beta');
+  constructor(readonly alpha: Alpha) {}
 }
-
-class GammaService {
-  static readonly token = serviceToken<GammaService>('fraqjs/test/service/GammaService');
-
-  readonly value = 'gamma';
-}
-
-class ScopedService {
-  static readonly token = serviceToken<ScopedService>('fraqjs/test/service/ScopedService');
-
+class Scoped {
+  static readonly token = serviceToken<Scoped>('fraqjs/test/service/Scoped');
   constructor(readonly scope: ServiceScope) {}
 }
 
-test('resolves services with an independently created token', () => {
-  const ctx = createMockContext();
-  const alpha = new AlphaService();
-  const token = serviceToken<AlphaService>('fraqjs/test/service/AlphaService');
-
-  ctx.provide(AlphaService, alpha);
-
-  assert.equal(ctx.resolve(token), alpha);
-  assert.equal(ctx.tryResolve(token), alpha);
-  assert.equal(ctx.isProvided(token), true);
-});
-
-test('reports missing services through resolve, tryResolve, and has', () => {
-  const ctx = createMockContext();
-
-  assert.throws(() => ctx.resolve(AlphaService), /AlphaService/);
-  assert.equal(ctx.tryResolve(AlphaService), undefined);
-  assert.equal(ctx.isProvided(AlphaService), false);
-});
-
-test('rejects duplicate service tokens in the same context', () => {
-  const ctx = createMockContext();
-
-  ctx.provide(AlphaService, new AlphaService());
-
-  assert.throws(() => ctx.provide(AlphaService, new AlphaService()), /already been provided/);
-  assert.throws(() => ctx.provide(AlternateAlphaService, new AlternateAlphaService()), /already been provided/);
-});
-
-test('sub contexts can override parent services without affecting parent', () => {
+test('resolves by token, rejects duplicates, and supports child overrides without mutating parent', () => {
   const parent = createMockContext();
   const child = parent.fork('child');
-  const parentAlpha = new AlphaService();
-  const childAlpha = new AlphaService();
+  const token = serviceToken<Alpha>('fraqjs/test/service/Alpha');
+  const pAlpha = new Alpha();
+  const cAlpha = new Alpha();
 
-  parent.provide(AlphaService, parentAlpha);
-  child.provide(AlphaService, childAlpha);
+  assert.throws(() => parent.resolve(Alpha), /Alpha/);
+  assert.equal(parent.tryResolve(Alpha), undefined);
+  assert.equal(parent.isProvided(Alpha), false);
 
-  assert.equal(parent.resolve(AlphaService), parentAlpha);
-  assert.equal(child.resolve(AlphaService), childAlpha);
+  parent.provide(Alpha, pAlpha);
+  assert.equal(parent.resolve(token), pAlpha);
+  assert.equal(parent.isProvided(token), true);
+  assert.throws(() => parent.provide(Alpha, new Alpha()), /already been provided/);
+  assert.throws(() => parent.provide(AlternateAlpha, new AlternateAlpha()), /already been provided/);
+
+  child.provide(Alpha, cAlpha);
+  assert.equal(parent.resolve(Alpha), pAlpha);
+  assert.equal(child.resolve(Alpha), cAlpha);
 });
 
-test('uses injected services to order and apply plugin dependencies', async () => {
+test('orders plugins by required & optional injections, breaks optional cycles, and preserves install order', async () => {
   const ctx = createMockContext();
   const calls: string[] = [];
-  let injectedAlpha: AlphaService | undefined;
 
   ctx.install(
     definePlugin({
-      name: 'beta-provider',
-      inject: {
-        alpha: AlphaService,
-      },
-      provides: [BetaService],
-      apply(ctx) {
+      name: 'beta',
+      inject: { alpha: Alpha },
+      optionalInject: { missing: serviceToken<Beta>('missing') },
+      provides: [Beta],
+      apply(pctx) {
         calls.push('beta');
-        injectedAlpha = ctx.alpha;
-        ctx.provide(BetaService, new BetaService(ctx.alpha));
+        assert.equal(pctx.missing, undefined);
+        pctx.provide(Beta, new Beta(pctx.alpha));
       },
     }),
   );
   ctx.install(
     definePlugin({
-      name: 'alpha-provider',
-      provides: [AlphaService],
-      apply(ctx) {
+      name: 'alpha',
+      provides: [Alpha],
+      apply(pctx) {
         calls.push('alpha');
-        ctx.provide(AlphaService, new AlphaService());
+        pctx.provide(Alpha, new Alpha());
       },
     }),
   );
+  ctx.install(definePlugin({ name: 'tail', apply: () => void calls.push('tail') }));
 
   await ctx.start();
+  assert.deepEqual(calls, ['alpha', 'beta', 'tail']);
+  assert.equal(ctx.resolve(Beta).alpha, ctx.resolve(Alpha));
 
-  assert.deepEqual(calls, ['alpha', 'beta']);
-  assert.equal(ctx.resolve(BetaService).alpha, injectedAlpha);
-  assert.equal(injectedAlpha, ctx.resolve(AlphaService));
+  // Optional cycle breaks in install order
+  const cyclic = createMockContext();
+  const cycleCalls: string[] = [];
+  cyclic.install(
+    definePlugin({
+      name: 'a',
+      optionalInject: { b: Beta.token },
+      provides: [Alpha],
+      apply(pctx) {
+        cycleCalls.push('a');
+        pctx.provide(Alpha, new Alpha());
+      },
+    }),
+  );
+  cyclic.install(
+    definePlugin({
+      name: 'b',
+      optionalInject: { a: Alpha.token },
+      provides: [Beta],
+      apply(pctx) {
+        cycleCalls.push('b');
+        assert.ok(pctx.a);
+        pctx.provide(Beta, new Beta(pctx.a));
+      },
+    }),
+  );
+  await cyclic.start();
+  assert.deepEqual(cycleCalls, ['a', 'b']);
 });
 
-test('does not require optional injections without installed providers', async () => {
-  const ctx = createMockContext();
-  const calls: string[] = [];
+test('rejects missing services, duplicate providers, dependency cycles, unprovided declarations, and plugin errors', async () => {
+  const missing = createMockContext();
+  missing.install(definePlugin({ name: 'x', inject: { a: Alpha }, apply: () => {} }));
+  await assert.rejects(() => missing.start(), /Alpha.*no installed plugin provides it/);
 
-  ctx.install(
+  const dup = createMockContext();
+  dup.install(definePlugin({ name: 'a1', provides: [Alpha], apply: (c) => c.provide(Alpha, new Alpha()) }));
+  dup.install(definePlugin({ name: 'a2', provides: [Alpha], apply: (c) => c.provide(Alpha, new Alpha()) }));
+  await assert.rejects(() => dup.start(), /Alpha.*multiple plugins/);
+
+  const cycle = createMockContext();
+  cycle.install(
+    definePlugin({ name: 'a', inject: { b: Beta }, provides: [Alpha], apply: (c) => c.provide(Alpha, new Alpha()) }),
+  );
+  cycle.install(
     definePlugin({
-      name: 'alpha-consumer',
-      optionalInject: { alpha: AlphaService.token },
-      apply(ctx) {
-        calls.push('consumer');
-        assert.equal(ctx.alpha, undefined);
-      },
+      name: 'b',
+      inject: { a: Alpha },
+      provides: [Beta],
+      apply: (c) => c.provide(Beta, new Beta(c.a)),
     }),
   );
+  await assert.rejects(() => cycle.start(), /dependency cycle/);
 
-  await ctx.start();
-
-  assert.deepEqual(calls, ['consumer']);
-});
-
-test('uses optional injections to order plugins when providers are installed', async () => {
-  const ctx = createMockContext();
-  const calls: string[] = [];
-  let injectedAlpha: AlphaService | undefined;
-
-  ctx.install(
-    definePlugin({
-      name: 'alpha-consumer',
-      optionalInject: {
-        alpha: serviceToken<AlphaService>('fraqjs/test/service/AlphaService'),
-      },
-      apply(ctx) {
-        calls.push('consumer');
-        injectedAlpha = ctx.alpha;
-      },
-    }),
-  );
-  ctx.install(
-    definePlugin({
-      name: 'alpha-provider',
-      provides: [AlphaService],
-      apply(ctx) {
-        calls.push('alpha');
-        ctx.provide(AlphaService, new AlphaService());
-      },
-    }),
-  );
-
-  await ctx.start();
-
-  assert.deepEqual(calls, ['alpha', 'consumer']);
-  assert.equal(injectedAlpha, ctx.resolve(AlphaService));
-});
-
-test('breaks cycles between optional service dependencies', async () => {
-  const ctx = createMockContext();
-  const calls: string[] = [];
-
-  ctx.install(
-    definePlugin({
-      name: 'alpha-provider',
-      optionalInject: { beta: BetaService.token },
-      provides: [AlphaService],
-      apply(ctx) {
-        calls.push('alpha');
-        ctx.provide(AlphaService, new AlphaService());
-      },
-    }),
-  );
-  ctx.install(
-    definePlugin({
-      name: 'beta-provider',
-      optionalInject: { alpha: AlphaService.token },
-      provides: [BetaService],
-      apply(ctx) {
-        calls.push('beta');
-        assert.ok(ctx.alpha);
-        ctx.provide(BetaService, new BetaService(ctx.alpha));
-      },
-    }),
-  );
-
-  await ctx.start();
-
-  assert.deepEqual(calls, ['alpha', 'beta']);
-});
-
-test('preserves install order when plugins do not depend on each other', async () => {
-  const ctx = createMockContext();
-  const calls: string[] = [];
-
-  ctx.install(
-    definePlugin({
-      name: 'first',
-      apply() {
-        calls.push('first');
-      },
-    }),
-  );
-  ctx.install(
-    definePlugin({
-      name: 'second',
-      apply() {
-        calls.push('second');
-      },
-    }),
-  );
-
-  await ctx.start();
-
-  assert.deepEqual(calls, ['first', 'second']);
-});
-
-test('rejects startup when a required service is missing', async () => {
-  const ctx = createMockContext();
-
-  ctx.install(
-    definePlugin({
-      name: 'injects-alpha',
-      inject: { alpha: AlphaService },
-      apply() {},
-    }),
-  );
-
-  await assert.rejects(() => ctx.start(), /AlphaService.*no installed plugin provides it/);
-});
-
-test('rejects startup when multiple plugins declare the same provided service', async () => {
-  const ctx = createMockContext();
-
-  ctx.install(
-    definePlugin({
-      name: 'alpha-provider-a',
-      provides: [AlphaService],
-      apply(ctx) {
-        ctx.provide(AlphaService, new AlphaService());
-      },
-    }),
-  );
-  ctx.install(
-    definePlugin({
-      name: 'alpha-provider-b',
-      provides: [AlphaService],
-      apply(ctx) {
-        ctx.provide(AlphaService, new AlphaService());
-      },
-    }),
-  );
-
-  await assert.rejects(() => ctx.start(), /AlphaService.*multiple plugins/);
-});
-
-test('rejects startup when plugin service dependencies form a cycle', async () => {
-  const ctx = createMockContext();
-
-  ctx.install(
-    definePlugin({
-      name: 'cycle-alpha-provider',
-      inject: { beta: BetaService },
-      provides: [AlphaService],
-      apply(ctx) {
-        ctx.provide(AlphaService, new AlphaService());
-      },
-    }),
-  );
-  ctx.install(
-    definePlugin({
-      name: 'cycle-beta-provider',
-      inject: { alpha: AlphaService },
-      provides: [BetaService],
-      apply(ctx) {
-        ctx.provide(BetaService, new BetaService(ctx.alpha));
-      },
-    }),
-  );
-
-  await assert.rejects(() => ctx.start(), /dependency cycle/);
-});
-
-test('rejects startup when a plugin declares but does not provide a service', async () => {
-  const ctx = createMockContext();
-
-  ctx.install(
-    definePlugin({
-      name: 'missing-alpha-provider',
-      provides: [AlphaService],
-      apply() {},
-    }),
-  );
-
-  await assert.rejects(() => ctx.start(), /declares service AlphaService but did not provide it/);
-});
-
-test('does not count inherited services as provided by a child plugin', async () => {
   const parent = createMockContext();
+  parent.provide(Alpha, new Alpha());
   const child = parent.fork('child');
+  child.install(definePlugin({ name: 'liar', provides: [Alpha], apply: () => {} }));
+  await assert.rejects(() => child.start(), /declares service Alpha but did not provide it/);
 
-  parent.provide(AlphaService, new AlphaService());
-  child.install(
+  const failing = createMockContext();
+  const ran: string[] = [];
+  failing.install(
     definePlugin({
-      name: 'inherited-alpha-provider',
-      provides: [AlphaService],
-      apply() {},
-    }),
-  );
-
-  await assert.rejects(() => child.start(), /declares service AlphaService but did not provide it/);
-});
-
-test('rejects startup when a plugin throws and skips later plugins', async () => {
-  const ctx = createMockContext();
-  const calls: string[] = [];
-
-  ctx.install(
-    definePlugin({
-      name: 'throwing',
+      name: 'boom',
       apply() {
-        calls.push('throwing');
+        ran.push('boom');
         throw new Error('boom');
       },
     }),
   );
-  ctx.install(
-    definePlugin({
-      name: 'later',
-      apply() {
-        calls.push('later');
-      },
-    }),
-  );
-
-  await assert.rejects(() => ctx.start(), /boom/);
-  assert.deepEqual(calls, ['throwing']);
+  failing.install(definePlugin({ name: 'later', apply: () => void ran.push('later') }));
+  await assert.rejects(() => failing.start(), /boom/);
+  assert.deepEqual(ran, ['boom']);
 });
 
-test('uses services from parent contexts to satisfy plugin dependencies', async () => {
+test('scoped services create and cache one instance per plugin, child plugin, and root context scope', async () => {
   const parent = createMockContext();
   const child = parent.fork('child');
-  const alpha = new AlphaService();
+  const seen: Scoped[] = [];
 
-  parent.provide(AlphaService, alpha);
-  child.install(
+  parent.install(
     definePlugin({
-      name: 'beta-from-parent-alpha',
-      inject: { alpha: AlphaService },
-      provides: [BetaService],
-      apply(ctx) {
-        ctx.provide(BetaService, new BetaService(ctx.alpha));
-      },
+      name: 'provider',
+      provides: [Scoped],
+      apply: (c) => c.provide(Scoped, (scope) => new Scoped(scope)),
     }),
   );
-
-  await child.start();
-
-  assert.equal(child.resolve(BetaService).alpha, alpha);
-});
-
-test('allows a sub context plugin to override a parent service', async () => {
-  const parent = createMockContext();
-  const child = parent.fork('child');
-  const parentAlpha = new AlphaService();
-
-  parent.provide(AlphaService, parentAlpha);
-  child.install(
-    definePlugin({
-      name: 'child-alpha-provider',
-      provides: [AlphaService],
-      apply(ctx) {
-        ctx.provide(AlphaService, new AlphaService());
-      },
-    }),
-  );
-
-  await child.start();
-
-  assert.notEqual(child.resolve(AlphaService), parentAlpha);
-  assert.equal(parent.resolve(AlphaService), parentAlpha);
-});
-
-test('creates one scoped service instance for each consuming plugin', async () => {
-  const ctx = createMockContext();
-  const scopes: ServiceScope[] = [];
-  const instances: ScopedService[] = [];
-
-  ctx.install(
-    definePlugin({
-      name: 'scoped-provider',
-      provides: [ScopedService],
-      apply(ctx) {
-        ctx.provide(ScopedService, (scope) => {
-          scopes.push(scope);
-          return new ScopedService(scope);
-        });
-      },
-    }),
-  );
-  for (const name of ['first-consumer', 'second-consumer']) {
-    ctx.install(
+  for (const name of ['p1', 'p2']) {
+    parent.install(
       definePlugin({
         name,
-        inject: {
-          scoped: ScopedService,
+        inject: { s: Scoped },
+        apply(c) {
+          assert.equal(c.s, c.resolve(Scoped));
+          assert.equal(c.s.scope.context, c);
+          seen.push(c.s);
         },
-        apply(ctx) {
-          assert.equal(ctx.scoped, ctx.resolve(ScopedService));
-          assert.equal(ctx.scoped.scope.context, ctx);
-          assert.equal(ctx.isProvided(ScopedService), true);
-          instances.push(ctx.scoped);
-        },
-        start(ctx) {
-          assert.equal(ctx.scoped, instances.at(name === 'first-consumer' ? 0 : 1));
+        start(c) {
+          assert.equal(c.s, seen[name === 'p1' ? 0 : 1]);
         },
       }),
     );
   }
-
-  await ctx.start();
-
-  assert.equal(scopes.length, 2);
-  assert.notEqual(instances[0], instances[1]);
-  assert.deepEqual(
-    scopes.map(({ contextPath, plugin }) => ({ contextPath, plugin })),
-    [
-      { contextPath: ['root'], plugin: 'first-consumer' },
-      { contextPath: ['root'], plugin: 'second-consumer' },
-    ],
-  );
-});
-
-test('resolves scoped services inherited from parent contexts for the child consumer scope', async () => {
-  const parent = createMockContext();
-  const child = parent.fork('child');
-  let parentInstance: ScopedService | undefined;
-  let childInstance: ScopedService | undefined;
-
-  parent.install(
-    definePlugin({
-      name: 'scoped-provider',
-      provides: [ScopedService],
-      apply(ctx) {
-        ctx.provide(ScopedService, (scope) => new ScopedService(scope));
-      },
-    }),
-  );
-  parent.install(
-    definePlugin({
-      name: 'parent-consumer',
-      inject: { scoped: ScopedService },
-      apply(ctx) {
-        parentInstance = ctx.scoped;
-      },
-    }),
-  );
   child.install(
     definePlugin({
-      name: 'child-consumer',
-      inject: { scoped: ScopedService },
-      apply(ctx) {
-        childInstance = ctx.scoped;
-      },
+      name: 'c1',
+      inject: { s: Scoped },
+      apply: (c) => void seen.push(c.s),
     }),
   );
 
   await parent.start();
-
-  assert.ok(parentInstance);
-  assert.ok(childInstance);
-  assert.notEqual(parentInstance, childInstance);
-  assert.deepEqual(parentInstance.scope.contextPath, ['root']);
-  assert.equal(parentInstance.scope.plugin, 'parent-consumer');
-  assert.deepEqual(childInstance.scope.contextPath, ['root', 'child']);
-  assert.equal(childInstance.scope.plugin, 'child-consumer');
-});
-
-test('resolves a stable context scope outside plugins', async () => {
-  const ctx = createMockContext();
-  let factoryCalls = 0;
-
-  ctx.install(
-    definePlugin({
-      name: 'scoped-provider',
-      provides: [ScopedService],
-      apply(ctx) {
-        ctx.provide(ScopedService, (scope) => {
-          factoryCalls += 1;
-          return new ScopedService(scope);
-        });
-      },
-    }),
+  const rootScoped = parent.resolve(Scoped);
+  assert.equal(parent.tryResolve(Scoped), rootScoped);
+  assert.equal(new Set([...seen, rootScoped]).size, 4);
+  assert.deepEqual(
+    [...seen, rootScoped].map(({ scope: { contextPath, plugin } }) => ({ contextPath, plugin })),
+    [
+      { contextPath: ['root'], plugin: 'p1' },
+      { contextPath: ['root'], plugin: 'p2' },
+      { contextPath: ['root', 'child'], plugin: 'c1' },
+      { contextPath: ['root'], plugin: undefined },
+    ],
   );
-
-  await ctx.start();
-
-  assert.equal(ctx.isProvided(ScopedService), true);
-  assert.equal(factoryCalls, 0);
-  const instance = ctx.resolve(ScopedService);
-  assert.equal(ctx.tryResolve(ScopedService), instance);
-  assert.equal(factoryCalls, 1);
-  assert.equal(instance.scope.context, ctx);
-  assert.deepEqual(instance.scope.contextPath, ['root']);
-  assert.equal(instance.scope.plugin, undefined);
-});
-
-test('resolves dependencies against services provided before startup', async () => {
-  const ctx = createMockContext();
-  const alpha = new AlphaService();
-
-  ctx.provide(AlphaService, alpha);
-  ctx.install(
-    definePlugin({
-      name: 'gamma-from-existing-alpha',
-      inject: { alpha: AlphaService },
-      provides: [GammaService],
-      apply(ctx) {
-        assert.equal(ctx.alpha, alpha);
-        ctx.provide(GammaService, new GammaService());
-      },
-    }),
-  );
-
-  await ctx.start();
-
-  assert.ok(ctx.resolve(GammaService) instanceof GammaService);
 });

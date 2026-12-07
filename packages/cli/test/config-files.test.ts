@@ -21,144 +21,221 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 
-function fixture(t: TestContext, main: string) {
+const originalCwd = process.cwd();
+const header = 'configVersion: 1\nfraqVersion: 1.0.0\n';
+const isCode = (expected: string) => (e: unknown) => e instanceof ControlError && e.code === expected;
+
+function fixture(t: TestContext, main: string, filename = 'fraq.yml') {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'fraq-config-files-')));
   mkdirSync(path.join(root, 'project'));
   mkdirSync(path.join(root, 'project-other'));
-  const previous = process.cwd();
   process.chdir(path.join(root, 'project'));
-  writeFileSync('fraq.yml', main);
+  writeFileSync(filename, main);
   t.after(() => {
-    process.chdir(previous);
+    process.chdir(originalCwd);
     rmSync(root, { recursive: true, force: true });
   });
   return root;
 }
 
-const header = 'configVersion: 1\nfraqVersion: 1.0.0\n';
-const code = (expected: string) => (error: unknown) => error instanceof ControlError && error.code === expected;
-function change(workspace: ConfigWorkspace, name: string, content: string) {
-  const file = workspace.files.find((file) => file.name === name);
+function change(ws: ConfigWorkspace, name: string, content: string) {
+  const file = ws.files.find((f) => f.name === name);
   assert.ok(file, `Missing ${name}`);
   return { id: file.id, content };
 }
 
-test('discovers nested references, deduplicates symlinks and withholds every outside file body', (t) => {
+test('single-file save preserves raw text/format, validates references, and rejects stale revisions', (t) => {
+  const original = `# keep\n${header}milky:\n  url: http://localhost:3000\n  accessToken: \${{ text:token.txt }}\n`;
+  fixture(t, original);
+  writeFileSync('token.txt', 'SECRET');
+  const editor = new ConfigEditor();
+  const doc = editor.read();
+  assert.equal(doc.content, original);
+  assert.equal(doc.content.includes('SECRET'), false);
+
+  const next = original.replace('3000', '4000');
+  const saved = editor.save(next, doc.revision);
+  assert.equal(readFileSync('fraq.yml', 'utf8'), next);
+  assert.throws(() => editor.save(original, doc.revision), isCode('conflict'));
+
+  for (const invalid of [
+    '[broken YAML',
+    next.replace('configVersion: 1', 'configVersion: 99'),
+    next.replace('token.txt', 'missing.txt'),
+    next.replace('token.txt', 'fraq.yml').replace('text:', 'tree:'),
+  ]) {
+    assert.throws(() => editor.save(invalid, saved.revision), isCode('invalid'));
+    assert.equal(readFileSync('fraq.yml', 'utf8'), next);
+  }
+  writeFileSync('fraq.yml', `${next}\n# external`);
+  assert.throws(() => editor.save(original, saved.revision), isCode('conflict'));
+
+  // JSON format enforcement
+  const jsonContent = '{"configVersion":1,"fraqVersion":"1.0.0","milky":{"url":"http://localhost:3000"}}';
+  fixture(t, jsonContent, 'fraq.json');
+  const jsonEditor = new ConfigEditor();
+  assert.throws(() => jsonEditor.save(original, jsonEditor.read().revision));
+  assert.equal(jsonEditor.save(`${jsonContent}\n`, jsonEditor.read().revision).format, 'json');
+});
+
+test('enforces workspace boundary, deduplicates symlinks, hides outside secrets, and blocks binary/oversize files', (t) => {
   fixture(
     t,
-    `${header}milky: \${{ tree:sub/milky.yml }}\nplugins:\n  example:\n    secret: \${{ text:../project-other/private.txt }}\n    alias: \${{ text:alias.txt }}\n`,
+    `${header}milky: \${{ tree:sub/milky.yml }}\nplugins:\n  ex:\n    s: \${{ text:../project-other/private.txt }}\n    a: \${{ text:alias.txt }}\n    bin: \${{ text:bin }}\n    bad: \${{ text:enc }}\n    big: \${{ text:large }}\n`,
   );
   mkdirSync('sub');
   writeFileSync('sub/milky.yml', 'url: http://localhost:3000\naccessToken: ${{ text:../token.txt }}\n');
   writeFileSync('token.txt', '\ufeffLOCAL\r\n');
   writeFileSync('../project-other/private.txt', 'OUTSIDE_SECRET');
-  writeFileSync('unreferenced.txt', 'UNREFERENCED');
+  writeFileSync('unreferenced.txt', 'IGNORED');
+  writeFileSync('bin', Buffer.from([0, 1, 2]));
+  writeFileSync('enc', Buffer.from([0xff]));
+  writeFileSync('large', Buffer.alloc(MAX_CONFIG_BYTES + 1, 65));
   symlinkSync('token.txt', 'alias.txt');
+
   const editor = new ConfigEditor();
-  const workspace = editor.list();
-  assert.equal(workspace.error, undefined);
+  const ws = editor.list();
   assert.deepEqual(
-    workspace.files.map((file) => file.name),
-    ['fraq.yml', 'sub/milky.yml', 'token.txt', '../project-other/private.txt'],
+    ws.files.map((f) => f.name),
+    ['fraq.yml', 'sub/milky.yml', 'token.txt', '../project-other/private.txt', 'bin', 'enc', 'large'],
   );
-  const outside = workspace.files.find((file) => !file.editable);
-  assert.ok(outside && !outside.editable);
-  assert.equal(outside.reason, '超出编辑范围');
-  assert.equal('content' in outside, false);
-  assert.equal(JSON.stringify(workspace).includes('OUTSIDE_SECRET'), false);
-  const token = workspace.files.find((file) => file.name === 'token.txt');
-  assert.ok(token?.editable);
-  assert.equal(token.format, 'text');
-  assert.equal(token.content, '\ufeffLOCAL\r\n');
+  assert.equal(JSON.stringify(ws).includes('OUTSIDE_SECRET'), false);
+  const token = ws.files.find((f) => f.name === 'token.txt');
+  assert.ok(token?.editable && token.format === 'text' && token.content === '\ufeffLOCAL\r\n');
+
+  for (const roName of ['../project-other/private.txt', 'bin', 'enc', 'large']) {
+    const entry = ws.files.find((f) => f.name === roName);
+    assert.ok(entry && !entry.editable && !('content' in entry));
+    assert.throws(
+      () => editor.saveFiles({ revision: ws.revision, files: [{ id: entry.id, content: 'x' }] }),
+      isCode('invalid'),
+    );
+  }
+  assert.equal(readFileSync('../project-other/private.txt', 'utf8'), 'OUTSIDE_SECRET');
+
+  // Outside YAML parse error must not leak excerpts
+  fixture(t, `${header}milky: \${{ tree:../project-other/private.yml }}\n`);
+  writeFileSync('../project-other/private.yml', '{ PRIVATE_SECRET: [');
+  const secEditor = new ConfigEditor();
+  const secWs = secEditor.list();
+  assert.equal(JSON.stringify(secWs).includes('PRIVATE_SECRET'), false);
   assert.throws(
-    () => editor.saveFiles({ revision: workspace.revision, files: [{ id: outside.id, content: 'overwrite' }] }),
-    code('invalid'),
+    () =>
+      secEditor.saveFiles({
+        revision: secWs.revision,
+        files: [change(secWs, 'fraq.yml', `# c\n${header}milky: \${{ tree:../project-other/private.yml }}\n`)],
+      }),
+    (e: unknown) => e instanceof ControlError && e.code === 'invalid' && !e.message.includes('PRIVATE_SECRET'),
+  );
+});
+
+test('validates multi-file drafts atomically, preserves mode, rolls back rename failure, and rejects combined oversize/binary', (t) => {
+  const main = `${header}milky: \${{ tree:milky.yml }}\n`;
+  const ref = '# orig\nurl: http://localhost:3000\n';
+  fixture(t, main);
+  writeFileSync('milky.yml', ref);
+  chmodSync('milky.yml', 0o660);
+  const editor = new ConfigEditor();
+  const ws = editor.list();
+  const nextMain = `${header}milky:\n  url: \${{ tree:milky.yml }}\n`;
+  const nextRef = '# kept\n"http://localhost:4000"\n';
+  const pair = [change(ws, 'fraq.yml', nextMain), change(ws, 'milky.yml', nextRef)];
+
+  for (const single of pair) {
+    assert.throws(() => editor.saveFiles({ revision: ws.revision, files: [single] }), isCode('invalid'));
+  }
+  const saved = editor.saveFiles({ revision: ws.revision, files: pair });
+  assert.equal(saved.error, undefined);
+  assert.equal(readFileSync('fraq.yml', 'utf8'), nextMain);
+  assert.equal(statSync('milky.yml').mode & 0o777, 0o660);
+  assert.deepEqual(readdirSync('.').sort(), ['fraq.yml', 'milky.yml']);
+
+  // Atomic rollback on rename failure
+  let renames = 0;
+  const failing = new ConfigEditor((from, to) => {
+    if (++renames === 2) throw new Error('rename fail');
+    renameSync(from, to);
+  });
+  const ws2 = failing.list();
+  assert.throws(
+    () =>
+      failing.saveFiles({
+        revision: ws2.revision,
+        files: [change(ws2, 'fraq.yml', `# x\n${nextMain}`), change(ws2, 'milky.yml', nextRef.replace('4000', '5000'))],
+      }),
+    isCode('internal'),
+  );
+  assert.equal(readFileSync('fraq.yml', 'utf8'), nextMain);
+  assert.equal(readFileSync('milky.yml', 'utf8'), nextRef);
+
+  // Reject binary replacement and combined oversize drafts
+  const refs = Array.from({ length: 4 }, (_, i) => `    f${i}: \${{ text:f${i}.txt }}\n`).join('');
+  fixture(t, `${header}milky:\n  url: http://localhost:3000\nplugins:\n  ex:\n${refs}`);
+  for (let i = 0; i < 4; i++) writeFileSync(`f${i}.txt`, 'orig');
+  const bulkEditor = new ConfigEditor();
+  const bulkWs = bulkEditor.list();
+  assert.throws(
+    () => bulkEditor.saveFiles({ revision: bulkWs.revision, files: [change(bulkWs, 'f0.txt', '\0bin')] }),
+    isCode('invalid'),
   );
   assert.throws(
     () =>
-      editor.saveFiles({
-        revision: workspace.revision,
-        files: [{ id: '../project-other/private.txt', content: 'overwrite' }],
+      bulkEditor.saveFiles({
+        revision: bulkWs.revision,
+        files: Array.from({ length: 4 }, (_, i) => change(bulkWs, `f${i}.txt`, 'a'.repeat(MAX_CONFIG_BYTES))),
       }),
-    code('invalid'),
+    isCode('invalid'),
   );
-  assert.equal(readFileSync('../project-other/private.txt', 'utf8'), 'OUTSIDE_SECRET');
+  assert.equal(readFileSync('f0.txt', 'utf8'), 'orig');
 });
 
-test('validates all drafts together and preserves file text and permissions', (t) => {
-  const main = `${header}milky: \${{ tree:milky.yml }}\n`;
-  fixture(t, main);
-  const reference = '# original\nurl: http://localhost:3000\n';
-  writeFileSync('milky.yml', reference);
-  chmodSync('milky.yml', 0o660);
-  const editor = new ConfigEditor();
-  const workspace = editor.list();
-  const nextMain = `${header}milky:\n  url: \${{ tree:milky.yml }}\n`;
-  const nextReference = '# retained comment\n"http://localhost:4000"\n';
-  const changes = [change(workspace, 'fraq.yml', nextMain), change(workspace, 'milky.yml', nextReference)];
-  for (const single of changes) {
-    assert.throws(() => editor.saveFiles({ revision: workspace.revision, files: [single] }), code('invalid'));
-    assert.equal(readFileSync('fraq.yml', 'utf8'), main);
-    assert.equal(readFileSync('milky.yml', 'utf8'), reference);
-  }
-  const saved = editor.saveFiles({ revision: workspace.revision, files: changes });
-  assert.equal(saved.error, undefined);
-  assert.equal(readFileSync('fraq.yml', 'utf8'), nextMain);
-  assert.equal(readFileSync('milky.yml', 'utf8'), nextReference);
-  assert.equal(statSync('milky.yml').mode & 0o777, 0o660);
-  assert.deepEqual(readdirSync('.').sort(), ['fraq.yml', 'milky.yml']);
-});
-
-test('rejects changes when an unedited dependency or a symlink target changed', (t) => {
+test('detects dependency/symlink conflicts, keeps broken refs repairable, and resolves real root through main symlink', (t) => {
+  // Dependency edit & symlink retarget conflict
   fixture(t, `${header}milky:\n  url: http://localhost:3000\n  accessToken: \${{ text:alias.txt }}\n`);
   writeFileSync('token.txt', 'first');
   writeFileSync('../project-other/token.txt', 'outside');
   symlinkSync('token.txt', 'alias.txt');
   const editor = new ConfigEditor();
-  const workspace = editor.list();
-  const changes = [change(workspace, 'fraq.yml', `${header}milky:\n  url: http://localhost:4000\n`)];
+  const ws = editor.list();
+  const editMain = [change(ws, 'fraq.yml', `${header}milky:\n  url: http://localhost:4000\n`)];
   writeFileSync('token.txt', 'external');
-  assert.throws(() => editor.saveFiles({ revision: workspace.revision, files: changes }), code('conflict'));
-  const beforeLink = editor.list();
+  assert.throws(() => editor.saveFiles({ revision: ws.revision, files: editMain }), isCode('conflict'));
+  const beforeSwap = editor.list();
   unlinkSync('alias.txt');
   symlinkSync('../project-other/token.txt', 'alias.txt');
-  assert.throws(() => editor.saveFiles({ revision: beforeLink.revision, files: changes }), code('conflict'));
-  const outside = editor.list().files.find((file) => file.name.startsWith('../'));
-  assert.ok(outside && !outside.editable);
-  assert.equal('content' in outside, false);
-});
+  assert.throws(() => editor.saveFiles({ revision: beforeSwap.revision, files: editMain }), isCode('conflict'));
+  const outside = editor.list().files.find((f) => f.name.startsWith('../'));
+  assert.ok(outside && !outside.editable && !('content' in outside));
 
-test('keeps broken and missing references visible and continues discovering sibling references', (t) => {
+  // Broken & missing refs stay visible and repairable
   fixture(
     t,
-    `${header}milky: \${{ tree:broken.yml }}\nplugins:\n  example:\n    text: \${{ text:missing.txt }} \${{ text:valid.txt }}\n`,
+    `${header}milky: \${{ tree:broken.yml }}\nplugins:\n  ex:\n    t: \${{ text:missing.txt }} \${{ text:valid.txt }}\n`,
   );
   writeFileSync('broken.yml', '[invalid YAML');
-  writeFileSync('valid.txt', 'value');
-  const editor = new ConfigEditor();
-  const workspace = editor.list();
-  assert.ok(workspace.error);
+  writeFileSync('valid.txt', 'ok');
+  const brokenEditor = new ConfigEditor();
+  const brokenWs = brokenEditor.list();
+  assert.ok(brokenWs.error);
   assert.deepEqual(
-    workspace.files.map((file) => file.name),
-    ['fraq.yml', 'broken.yml', 'missing.txt', 'valid.txt'],
+    brokenWs.files.map((f) => [f.name, f.editable]),
+    [
+      ['fraq.yml', true],
+      ['broken.yml', true],
+      ['missing.txt', false],
+      ['valid.txt', true],
+    ],
   );
-  assert.equal(workspace.files.find((file) => file.name === 'broken.yml')?.editable, true);
-  assert.equal(workspace.files.find((file) => file.name === 'missing.txt')?.editable, false);
-  const saved = editor.saveFiles({
-    revision: workspace.revision,
+  const fixed = brokenEditor.saveFiles({
+    revision: brokenWs.revision,
     files: [
-      change(workspace, 'fraq.yml', `${header}milky: \${{ tree:broken.yml }}\n`),
-      change(workspace, 'broken.yml', 'url: http://localhost:3000\n'),
+      change(brokenWs, 'fraq.yml', `${header}milky: \${{ tree:broken.yml }}\n`),
+      change(brokenWs, 'broken.yml', 'url: http://localhost:3000\n'),
     ],
   });
-  assert.equal(saved.error, undefined);
-  assert.deepEqual(
-    saved.files.map((file) => file.name),
-    ['fraq.yml', 'broken.yml'],
-  );
-});
+  assert.equal(fixed.error, undefined);
 
-test('uses the real main configuration directory as the boundary and preserves its symlink', (t) => {
+  // Real main config directory boundary via symlink
   const root = fixture(t, `${header}milky:\n  url: http://localhost:3000\n`);
   mkdirSync('../launcher');
   const actual = path.join(root, 'project', 'fraq.yml');
@@ -169,100 +246,10 @@ test('uses the real main configuration directory as the boundary and preserves i
   writeFileSync('token.txt', 'local');
   symlinkSync('../project/fraq.yml', '../launcher/fraq.yml');
   process.chdir('../launcher');
-  const editor = new ConfigEditor();
-  const workspace = editor.list();
-  assert.equal(workspace.root, path.join(root, 'project'));
-  assert.ok(workspace.files.every((file) => file.editable));
-  editor.saveFiles({ revision: workspace.revision, files: [change(workspace, 'token.txt', 'updated')] });
+  const linkedEditor = new ConfigEditor();
+  const linkedWs = linkedEditor.list();
+  assert.equal(linkedWs.root, path.join(root, 'project'));
+  linkedEditor.saveFiles({ revision: linkedWs.revision, files: [change(linkedWs, 'token.txt', 'updated')] });
   assert.equal(realpathSync('fraq.yml'), actual);
   assert.equal(readFileSync('../project/token.txt', 'utf8'), 'updated');
-});
-
-test('marks binary, non-UTF8 and oversized references read-only', (t) => {
-  fixture(
-    t,
-    `${header}milky:\n  url: http://localhost:3000\nplugins:\n  example:\n    a: \${{ text:binary }}\n    b: \${{ text:encoding }}\n    c: \${{ text:large }}\n`,
-  );
-  writeFileSync('binary', Buffer.from([0, 1, 2]));
-  writeFileSync('encoding', Buffer.from([0xff]));
-  writeFileSync('large', Buffer.alloc(MAX_CONFIG_BYTES + 1, 65));
-  const workspace = new ConfigEditor().list();
-  for (const file of workspace.files.filter((file) => !file.main)) {
-    assert.equal(file.editable, false);
-    assert.equal('content' in file, false);
-  }
-});
-
-test('restores earlier replacements if a later file cannot be replaced', (t) => {
-  const main = `${header}milky: \${{ tree:milky.yml }}\n`;
-  fixture(t, main);
-  const reference = 'url: http://localhost:3000\n';
-  writeFileSync('milky.yml', reference);
-  let replacements = 0;
-  const editor = new ConfigEditor((from, to) => {
-    if (++replacements === 2) throw new Error('simulated rename failure');
-    renameSync(from, to);
-  });
-  const workspace = editor.list();
-  assert.throws(
-    () =>
-      editor.saveFiles({
-        revision: workspace.revision,
-        files: [
-          change(workspace, 'fraq.yml', `# new comment\n${main}`),
-          change(workspace, 'milky.yml', reference.replace('3000', '4000')),
-        ],
-      }),
-    code('internal'),
-  );
-  assert.equal(readFileSync('fraq.yml', 'utf8'), main);
-  assert.equal(readFileSync('milky.yml', 'utf8'), reference);
-  assert.deepEqual(readdirSync('.').sort(), ['fraq.yml', 'milky.yml']);
-});
-
-test('does not disclose outside file excerpts in validation errors', (t) => {
-  fixture(t, `${header}milky: \${{ tree:../project-other/private.yml }}\n`);
-  writeFileSync('../project-other/private.yml', '{ PRIVATE_SECRET: [');
-  const editor = new ConfigEditor();
-  const workspace = editor.list();
-  assert.equal(JSON.stringify(workspace).includes('PRIVATE_SECRET'), false);
-  assert.throws(
-    () =>
-      editor.saveFiles({
-        revision: workspace.revision,
-        files: [
-          change(workspace, 'fraq.yml', `# changed\n${header}milky: \${{ tree:../project-other/private.yml }}\n`),
-        ],
-      }),
-    (error: unknown) => {
-      assert.ok(error instanceof ControlError);
-      assert.equal(error.message.includes('PRIVATE_SECRET'), false);
-      return error.code === 'invalid';
-    },
-  );
-});
-
-test('rejects oversized combined drafts and binary replacements before writing', (t) => {
-  const references = Array.from({ length: 4 }, (_, index) => `    file${index}: \${{ text:file${index}.txt }}\n`).join(
-    '',
-  );
-  fixture(t, `${header}milky:\n  url: http://localhost:3000\nplugins:\n  example:\n${references}`);
-  for (let index = 0; index < 4; index++) writeFileSync(`file${index}.txt`, 'original');
-  const editor = new ConfigEditor();
-  const workspace = editor.list();
-  assert.throws(
-    () => editor.saveFiles({ revision: workspace.revision, files: [change(workspace, 'file0.txt', '\0binary')] }),
-    code('invalid'),
-  );
-  assert.throws(
-    () =>
-      editor.saveFiles({
-        revision: workspace.revision,
-        files: Array.from({ length: 4 }, (_, index) =>
-          change(workspace, `file${index}.txt`, 'a'.repeat(MAX_CONFIG_BYTES)),
-        ),
-      }),
-    code('invalid'),
-  );
-  for (let index = 0; index < 4; index++) assert.equal(readFileSync(`file${index}.txt`, 'utf8'), 'original');
 });

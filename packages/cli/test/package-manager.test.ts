@@ -6,97 +6,57 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-async function writePackageManagerShim(
-  directory: string,
-  name: PackageManagerName,
-  behavior: 'fail' | 'hang' | string,
-): Promise<string> {
-  await mkdir(directory, { recursive: true });
-  const commandPath = path.join(directory, `${name}${process.platform === 'win32' ? '.cmd' : ''}`);
-  const contents =
-    process.platform === 'win32'
-      ? behavior === 'fail'
-        ? '@echo off\r\nexit /b 1\r\n'
-        : behavior === 'hang'
-          ? '@echo off\r\n"%SystemRoot%\\System32\\ping.exe" 127.0.0.1 -n 30 >nul\r\n'
-          : `@echo off\r\necho ${behavior}\r\n`
-      : behavior === 'fail'
-        ? '#!/bin/sh\nexit 1\n'
-        : behavior === 'hang'
-          ? '#!/bin/sh\n/bin/sleep 30\n'
-          : `#!/bin/sh\nprintf '${behavior}\\n'\n`;
-
-  await writeFile(commandPath, contents);
-  if (process.platform !== 'win32') {
-    await chmod(commandPath, 0o755);
-  }
-  return commandPath;
+async function writeShim(dir: string, name: PackageManagerName, behavior: 'fail' | 'hang' | string) {
+  await mkdir(dir, { recursive: true });
+  const isWin = process.platform === 'win32';
+  const cmd = path.join(dir, `${name}${isWin ? '.cmd' : ''}`);
+  const body = isWin
+    ? behavior === 'fail'
+      ? '@echo off\r\nexit /b 1\r\n'
+      : behavior === 'hang'
+        ? '@echo off\r\n"%SystemRoot%\\System32\\ping.exe" 127.0.0.1 -n 30 >nul\r\n'
+        : `@echo off\r\necho ${behavior}\r\n`
+    : behavior === 'fail'
+      ? '#!/bin/sh\nexit 1\n'
+      : behavior === 'hang'
+        ? '#!/bin/sh\n/bin/sleep 30\n'
+        : `#!/bin/sh\nprintf '${behavior}\\n'\n`;
+  await writeFile(cmd, body);
+  if (!isWin) await chmod(cmd, 0o755);
+  return cmd;
 }
 
-async function withPath<T>(directories: string[], callback: () => Promise<T>): Promise<T> {
-  const originalPath = process.env.PATH;
-  const originalPathExt = process.env.PATHEXT;
-  process.env.PATH = directories.join(path.delimiter);
-  if (process.platform === 'win32') {
-    process.env.PATHEXT = '.CMD';
-  }
-
+async function withPath<T>(dirs: string[], fn: () => Promise<T>) {
+  const prevPath = process.env.PATH;
+  const prevExt = process.env.PATHEXT;
+  process.env.PATH = dirs.join(path.delimiter);
+  if (process.platform === 'win32') process.env.PATHEXT = '.CMD';
   try {
-    return await callback();
+    return await fn();
   } finally {
-    if (originalPath === undefined) {
-      delete process.env.PATH;
-    } else {
-      process.env.PATH = originalPath;
-    }
-    if (originalPathExt === undefined) {
-      delete process.env.PATHEXT;
-    } else {
-      process.env.PATHEXT = originalPathExt;
-    }
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevExt === undefined) delete process.env.PATHEXT;
+    else process.env.PATHEXT = prevExt;
   }
 }
 
-test('detects a package manager whose command path contains spaces', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq package manager '));
+test('detects PMs with spaces in PATH, skips broken shims, and times out hung shims', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq pm '));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const binPath = path.join(root, 'bin with spaces');
-  const commandPath = await writePackageManagerShim(binPath, 'npm', '10.9.2');
 
-  const result = await withPath([binPath], () => detectPackageManager('npm'));
+  const spaced = await writeShim(path.join(root, 'bin with spaces'), 'npm', '10.9.2');
+  const npmRes = await withPath([path.dirname(spaced)], () => detectPackageManager('npm'));
+  assert.deepEqual([npmRes.installed, npmRes.commandPath, npmRes.version], [true, spaced, '10.9.2']);
 
-  assert.equal(result.installed, true);
-  assert.equal(result.commandPath, commandPath);
-  assert.equal(result.version, '10.9.2');
-});
+  const broken = await writeShim(path.join(root, 'broken'), 'pnpm', 'fail');
+  const goodPnpm = await writeShim(path.join(root, 'good-pnpm'), 'pnpm', '9.15.0');
+  const pnpmRes = await withPath([path.dirname(broken), path.dirname(goodPnpm)], () => detectPackageManager('pnpm'));
+  assert.equal(pnpmRes.commandPath, goodPnpm);
+  assert.deepEqual(pnpmRes.allCommandPaths, [broken, goodPnpm]);
 
-test('uses the next PATH candidate when the first shim is broken', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq-package-manager-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const brokenCommand = await writePackageManagerShim(path.join(root, 'broken'), 'pnpm', 'fail');
-  const workingCommand = await writePackageManagerShim(path.join(root, 'working'), 'pnpm', '9.15.0');
-
-  const result = await withPath([path.dirname(brokenCommand), path.dirname(workingCommand)], () =>
-    detectPackageManager('pnpm'),
-  );
-
-  assert.equal(result.installed, true);
-  assert.equal(result.commandPath, workingCommand);
-  assert.equal(result.version, '9.15.0');
-  assert.deepEqual(result.allCommandPaths, [brokenCommand, workingCommand]);
-});
-
-test('times out a stuck shim and continues to the next PATH candidate', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'fraq-package-manager-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const stuckCommand = await writePackageManagerShim(path.join(root, 'stuck'), 'yarn', 'hang');
-  const workingCommand = await writePackageManagerShim(path.join(root, 'working'), 'yarn', '1.22.22');
-
-  const result = await withPath([path.dirname(stuckCommand), path.dirname(workingCommand)], () =>
-    detectPackageManager('yarn'),
-  );
-
-  assert.equal(result.installed, true);
-  assert.equal(result.commandPath, workingCommand);
-  assert.equal(result.version, '1.22.22');
+  const hung = await writeShim(path.join(root, 'hung'), 'yarn', 'hang');
+  const goodYarn = await writeShim(path.join(root, 'good-yarn'), 'yarn', '1.22.22');
+  const yarnRes = await withPath([path.dirname(hung), path.dirname(goodYarn)], () => detectPackageManager('yarn'));
+  assert.deepEqual([yarnRes.installed, yarnRes.commandPath, yarnRes.version], [true, goodYarn, '1.22.22']);
 });

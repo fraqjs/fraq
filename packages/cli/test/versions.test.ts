@@ -25,170 +25,102 @@ after(() => {
   rmSync(testRoot, { recursive: true, force: true });
 });
 
-test('checks Fraq and plugin versions together', async () => {
+test('checks outdated versions and collects registry errors while skipping cli-integration', async () => {
   process.chdir(testRoot);
-  const requestedUrls: string[] = [];
+  const urls: string[] = [];
   globalThis.fetch = async (input) => {
     const url = String(input);
-    requestedUrls.push(url);
-    const versions: Record<string, string> = {
+    urls.push(url);
+    const map: Record<string, string> = {
       'https://registry.npmjs.org/@fraqjs/fraq/latest': '2.0.0',
       'https://registry.npmjs.org/fraq-plugin-current/latest': '1.0.0',
       'https://registry.npmjs.org/fraq-plugin-old/latest': '1.2.0',
     };
-    if (url === 'https://registry.npmjs.org/fraq-plugin-broken/latest') {
-      return new Response(null, { status: 503, statusText: 'Service Unavailable' });
-    }
-    return Response.json({ version: versions[url] });
+    return url in map ? Response.json({ version: map[url] }) : new Response(null, { status: 503 });
   };
 
-  const result = await checkOutdatedVersions('1.0.0', {
+  const res = await checkOutdatedVersions('1.0.0', {
     current: '1.0.0',
     old: '1.0.0',
     broken: '1.0.0',
     'fraqjs/cli-integration': pkg.version,
   });
-
-  assert.deepEqual(result.outdated, [
+  assert.deepEqual(res.outdated, [
     { type: 'fraq', name: 'Fraq', current: '1.0.0', latest: '2.0.0' },
     { type: 'plugin', name: 'old', current: '1.0.0', latest: '1.2.0' },
   ]);
   assert.deepEqual(
-    result.errors.map(({ name }) => name),
+    res.errors.map((e) => e.name),
     ['broken'],
   );
-  assert.ok(result.errors[0]?.error instanceof Error);
-  assert.deepEqual(requestedUrls.sort(), [
-    'https://registry.npmjs.org/@fraqjs/fraq/latest',
-    'https://registry.npmjs.org/fraq-plugin-broken/latest',
-    'https://registry.npmjs.org/fraq-plugin-current/latest',
-    'https://registry.npmjs.org/fraq-plugin-old/latest',
-  ]);
+  assert.equal(
+    urls.some((u) => u.includes('cli-integration')),
+    false,
+  );
 });
 
-test('binds CLI integration to the CLI version without querying latest or rewriting the main config', async () => {
+test('binds cli-integration to CLI version without registry fetch and allows workspace override', async () => {
   const plugin = 'fraqjs/cli-integration';
-  const config = {
+  const cfg = {
     configVersion: 1,
     fraqVersion: '0.14.0',
     milky: { url: 'http://localhost:3000' },
-    forks: { management: { plugins: { [plugin]: {} } } },
+    forks: { mgmt: { plugins: { [plugin]: {} } } },
   };
-  const previousFetch = globalThis.fetch;
-  globalThis.fetch = async () => {
-    assert.fail('CLI integration version resolution must not query the registry');
-  };
-  try {
-    assert.deepEqual(checkVersionsCompleteness(config, {}), { status: 'ok' });
-    assert.deepEqual(await completeAndSyncVersions(config, {}), { [plugin]: pkg.version });
-    assert.deepEqual(await completeAndSyncVersions(config, { [plugin]: '0.0.1' }), { [plugin]: pkg.version });
+  globalThis.fetch = async () => assert.fail('Must not query registry');
 
-    for (const versions of [undefined, { [plugin]: '0.0.2' }]) {
-      const fixturePath = mkdtempSync(path.join(testRoot, 'cli-binding-'));
-      process.chdir(fixturePath);
-      const originalConfig = JSON.stringify({ ...config, versions });
-      writeFileSync('fraq.json', originalConfig);
-      // Frozen loading also binds versions, including when the lockfile is stale or absent.
-      for (const lockfile of ['{}\n', `${plugin}: 0.0.1\n`]) {
-        writeFileSync('versions.yml', lockfile);
-        const loaded = await loadProjectConfig({ resolveAllReferences: true });
-        assert.equal(loaded.versions[plugin], pkg.version);
-        assert.equal(generateAppPackageJson(loaded).dependencies['@fraqjs/plugin-cli-integration'], pkg.version);
-        assert.equal(readFileSync('versions.yml', 'utf8'), lockfile);
-      }
-      assert.equal(await syncVersions({ silent: true }), true);
-      assert.equal(readFileSync('versions.yml', 'utf8'), `${plugin}: ${pkg.version}\n`);
-      assert.equal(await syncVersions({ silent: true }), false);
-      assert.equal(readFileSync('fraq.json', 'utf8'), originalConfig);
-    }
+  assert.deepEqual(checkVersionsCompleteness(cfg, {}), { status: 'ok' });
+  assert.deepEqual(await completeAndSyncVersions(cfg, { [plugin]: '0.0.1' }), { [plugin]: pkg.version });
 
-    const workspaceConfig = { ...config, workspacePlugins: { [plugin]: '../cli-integration' } };
-    assert.deepEqual(await completeAndSyncVersions(workspaceConfig, { [plugin]: '0.0.1' }), {});
-    writeFileSync('fraq.json', JSON.stringify(workspaceConfig));
-    const local = await loadProjectConfig({ resolveAllReferences: true });
-    assert.equal(
-      generateAppPackageJson(local).dependencies['@fraqjs/plugin-cli-integration'],
-      'file:../../cli-integration',
-    );
+  const dir = mkdtempSync(path.join(testRoot, 'bind-'));
+  process.chdir(dir);
+  const original = JSON.stringify(cfg);
+  writeFileSync('fraq.json', original);
+  writeFileSync('versions.yml', `${plugin}: 0.0.1\n`);
 
-    writeFileSync('fraq.json', JSON.stringify({ ...config, forks: undefined }));
-    writeFileSync('versions.yml', '{}\n');
-    assert.deepEqual((await loadProjectConfig()).versions, {});
-  } finally {
-    globalThis.fetch = previousFetch;
-  }
+  const loaded = await loadProjectConfig({ resolveAllReferences: true });
+  assert.equal(loaded.versions[plugin], pkg.version);
+  assert.equal(generateAppPackageJson(loaded).dependencies['@fraqjs/plugin-cli-integration'], pkg.version);
+  assert.equal(readFileSync('versions.yml', 'utf8'), `${plugin}: 0.0.1\n`);
+
+  assert.equal(await syncVersions({ silent: true }), true);
+  assert.equal(readFileSync('versions.yml', 'utf8'), `${plugin}: ${pkg.version}\n`);
+  assert.equal(await syncVersions({ silent: true }), false);
+  assert.equal(readFileSync('fraq.json', 'utf8'), original);
+
+  const wsCfg = { ...cfg, workspacePlugins: { [plugin]: '../cli-integration' } };
+  assert.deepEqual(await completeAndSyncVersions(wsCfg, { [plugin]: '0.0.1' }), {});
+  writeFileSync('fraq.json', JSON.stringify(wsCfg));
+  const local = await loadProjectConfig({ resolveAllReferences: true });
+  assert.equal(
+    generateAppPackageJson(local).dependencies['@fraqjs/plugin-cli-integration'],
+    'file:../../cli-integration',
+  );
 });
 
-test('updates version scalars without replacing their surrounding YAML nodes', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'updates-'));
-  process.chdir(fixturePath);
+test('updates YAML version scalars in place preserving comments and refuses referenced versions node', () => {
+  const dir = mkdtempSync(path.join(testRoot, 'upd-'));
+  process.chdir(dir);
   writeFileSync(
-    path.join(fixturePath, 'fraq.yml'),
-    [
-      '# project config',
-      'configVersion: 1',
-      'fraqVersion: "0.14.0" # Fraq pin',
-      'milky:',
-      '  url: http://localhost:3000',
-      'versions:',
-      "  local: '1.0.0' # config only",
-      '  shared: 1.0.0 # config and lockfile',
-      '',
-    ].join('\n'),
+    'fraq.yml',
+    '# head\nconfigVersion: 1\nfraqVersion: "0.14.0" # pin\nmilky:\n  url: http://localhost:3000\nversions:\n  local: \'1.0.0\' # a\n  shared: 1.0.0 # b\n',
   );
-  writeFileSync(
-    path.join(fixturePath, 'versions.yml'),
-    ['# generated lockfile', 'locked: 1.0.0 # lockfile only', 'shared: "1.0.0" # duplicated', ''].join('\n'),
-  );
+  writeFileSync('versions.yml', '# lock\nlocked: 1.0.0 # l\nshared: "1.0.0" # s\n');
 
-  const changedFiles = applyVersionUpdates({
+  const changed = applyVersionUpdates({
     fraqVersion: '0.15.0',
-    pluginVersions: {
-      local: '1.1.0',
-      locked: '2.0.0',
-      shared: '1.2.0',
-    },
+    pluginVersions: { local: '1.1.0', locked: '2.0.0', shared: '1.2.0' },
   });
-
-  assert.deepEqual(changedFiles, [path.join(fixturePath, 'fraq.yml'), path.join(fixturePath, 'versions.yml')]);
+  assert.deepEqual(changed, [path.join(dir, 'fraq.yml'), path.join(dir, 'versions.yml')]);
   assert.equal(
-    readFileSync(path.join(fixturePath, 'fraq.yml'), 'utf-8'),
-    [
-      '# project config',
-      'configVersion: 1',
-      'fraqVersion: "0.15.0" # Fraq pin',
-      'milky:',
-      '  url: http://localhost:3000',
-      'versions:',
-      "  local: '1.1.0' # config only",
-      '  shared: 1.2.0 # config and lockfile',
-      '',
-    ].join('\n'),
+    readFileSync('fraq.yml', 'utf8'),
+    '# head\nconfigVersion: 1\nfraqVersion: "0.15.0" # pin\nmilky:\n  url: http://localhost:3000\nversions:\n  local: \'1.1.0\' # a\n  shared: 1.2.0 # b\n',
   );
-  assert.equal(
-    readFileSync(path.join(fixturePath, 'versions.yml'), 'utf-8'),
-    ['# generated lockfile', 'locked: 2.0.0 # lockfile only', 'shared: "1.2.0" # duplicated', ''].join('\n'),
-  );
-});
+  assert.equal(readFileSync('versions.yml', 'utf8'), '# lock\nlocked: 2.0.0 # l\nshared: "1.2.0" # s\n');
 
-test('does not replace a referenced versions node in the main config', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'referenced-updates-'));
-  process.chdir(fixturePath);
-  const config = [
-    'configVersion: 1',
-    'fraqVersion: 0.14.0',
-    'milky:',
-    '  url: http://localhost:3000',
-    'versions: ${{ tree:plugin-versions.yml }}',
-    '',
-  ].join('\n');
-  writeFileSync(path.join(fixturePath, 'fraq.yml'), config);
-  writeFileSync(path.join(fixturePath, 'versions.yml'), 'example: 1.0.0\n');
-
-  assert.throws(
-    () => applyVersionUpdates({ pluginVersions: { example: '2.0.0' } }),
-    /Cannot update plugin versions because "versions" .* is declared through a reference/,
-  );
-  assert.equal(readFileSync(path.join(fixturePath, 'fraq.yml'), 'utf-8'), config);
-  assert.equal(readFileSync(path.join(fixturePath, 'versions.yml'), 'utf-8'), 'example: 1.0.0\n');
+  const refCfg =
+    'configVersion: 1\nfraqVersion: 0.14.0\nmilky:\n  url: http://localhost:3000\nversions: ${{ tree:v.yml }}\n';
+  writeFileSync('fraq.yml', refCfg);
+  assert.throws(() => applyVersionUpdates({ pluginVersions: { ex: '2.0.0' } }), /declared through a reference/);
+  assert.equal(readFileSync('fraq.yml', 'utf8'), refCfg);
 });

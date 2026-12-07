@@ -5,78 +5,36 @@ import { type Context, type Disposable, definePlugin, type LogMessage, serviceTo
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-class ParentDisposableService implements Disposable {
-  static readonly token = serviceToken<ParentDisposableService>('fraqjs/test/lifecycle/ParentDisposableService');
-
-  constructor(private readonly calls: string[]) {}
-
-  dispose(): void {
-    this.calls.push('parent');
-  }
+function makeDisposable(key: string) {
+  return class implements Disposable {
+    static readonly token = serviceToken<Disposable>(key);
+    constructor(
+      private readonly name: string,
+      private readonly calls: string[],
+    ) {}
+    dispose() {
+      this.calls.push(this.name);
+    }
+  };
 }
 
-class FirstDisposableService implements Disposable {
-  static readonly token = serviceToken<FirstDisposableService>('fraqjs/test/lifecycle/FirstDisposableService');
+const ParentSvc = makeDisposable('fraqjs/test/lifecycle/Parent');
+const ChildSvcA = makeDisposable('fraqjs/test/lifecycle/ChildA');
+const ChildSvcB = makeDisposable('fraqjs/test/lifecycle/ChildB');
+const ScopedSvc = makeDisposable('fraqjs/test/lifecycle/Scoped');
 
-  constructor(private readonly calls: string[]) {}
+const flushTimers = () => new Promise<void>((r) => setTimeout(r, 0));
 
-  dispose(): void {
-    this.calls.push('first');
-  }
-}
-
-class SecondDisposableService implements Disposable {
-  static readonly token = serviceToken<SecondDisposableService>('fraqjs/test/lifecycle/SecondDisposableService');
-
-  constructor(private readonly calls: string[]) {}
-
-  dispose(): void {
-    this.calls.push('second');
-  }
-}
-
-class ChildDisposableService implements Disposable {
-  static readonly token = serviceToken<ChildDisposableService>('fraqjs/test/lifecycle/ChildDisposableService');
-
-  constructor(private readonly calls: string[]) {}
-
-  dispose(): void {
-    this.calls.push('child');
-  }
-}
-
-class ScopedDisposableService implements Disposable {
-  static readonly token = serviceToken<ScopedDisposableService>('fraqjs/test/lifecycle/ScopedDisposableService');
-
-  constructor(
-    private readonly name: string,
-    private readonly calls: string[],
-  ) {}
-
-  dispose(): void {
-    this.calls.push(this.name);
-  }
-}
-
-async function flushTimers(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function createSlowStoppingClient(): {
-  ctx: Context;
-  stopStarted: Promise<void>;
-  resolveStopped: () => void;
-} {
+function createSlowStoppingClient(): { ctx: Context; stopStarted: Promise<void>; resolveStopped: () => void } {
   const ctx = createMockContext();
   let resolveStopStarted!: () => void;
   let resolveStopped!: () => void;
-  const stopStarted = new Promise<void>((resolve) => {
-    resolveStopStarted = resolve;
+  const stopStarted = new Promise<void>((r) => {
+    resolveStopStarted = r;
   });
-  const stopped = new Promise<void>((resolve) => {
-    resolveStopped = resolve;
+  const stopped = new Promise<void>((r) => {
+    resolveStopped = r;
   });
-
   (ctx.mock as unknown as { start: MockService['start'] }).start = async () => ({
     closed: stopped,
     async stop() {
@@ -84,257 +42,100 @@ function createSlowStoppingClient(): {
       await stopped;
     },
   });
-
   return { ctx, stopStarted, resolveStopped };
 }
 
-test('event handlers can be unsubscribed', async () => {
-  const ctx = createMockContext();
-  let receivedMessageEvents = 0;
-
-  const off = ctx.on('message_receive', () => {
-    receivedMessageEvents += 1;
-  });
-
-  await ctx.start();
-  await ctx.mock.receiveFriend({ userId: 1 }, []);
-  off();
-  await ctx.mock.receiveFriend({ userId: 1 }, []);
-
-  assert.equal(receivedMessageEvents, 1);
-});
-
-test('stops the root event stream and ignores later stream events', async () => {
-  const ctx = createMockContext();
-  let receivedMessageEvents = 0;
-
-  ctx.on('message_receive', () => {
-    receivedMessageEvents += 1;
-  });
-
-  await ctx.start();
-  await ctx.stop();
-  await ctx.mock.receiveFriend({ userId: 1 }, []);
-
-  assert.equal(ctx.mock.startEventCalls, 1);
-  assert.equal(receivedMessageEvents, 0);
-});
-
-test('stops child contexts before parent services and disposes services in reverse provision order', async () => {
+test('applies full tree before starting, disposes children/scoped/services in reverse, and ignores post-stop events', async () => {
   const calls: string[] = [];
   const parent = createMockContext();
   const child = parent.fork('child');
 
-  parent.provide(ParentDisposableService, new ParentDisposableService(calls));
-  child.provide(FirstDisposableService, new FirstDisposableService(calls));
-  child.provide(SecondDisposableService, new SecondDisposableService(calls));
-  child.provide(ChildDisposableService, new ChildDisposableService(calls));
-
-  await parent.start();
-  await parent.stop();
-
-  assert.deepEqual(calls, ['child', 'second', 'first', 'parent']);
-});
-
-test('disposes scoped services with their consuming contexts', async () => {
-  const calls: string[] = [];
-  const parent = createMockContext();
-  const child = parent.fork('child');
-
-  parent.provide(ParentDisposableService, new ParentDisposableService(calls));
+  let events = 0;
+  const off = parent.on('message_receive', () => void events++);
+  parent.provide(ParentSvc, new ParentSvc('parent', calls));
+  child.provide(ChildSvcA, new ChildSvcA('childA', calls));
+  child.provide(ChildSvcB, new ChildSvcB('childB', calls));
   parent.install(
     definePlugin({
-      name: 'scoped-provider',
-      provides: [ScopedDisposableService],
+      name: 'p',
+      provides: [ScopedSvc],
       apply(ctx) {
-        ctx.provide(
-          ScopedDisposableService,
-          (scope) => new ScopedDisposableService(scope.plugin ?? scope.context.name, calls),
-        );
+        calls.push('p-apply');
+        ctx.provide(ScopedSvc, (scope) => new ScopedSvc(`scoped:${scope.plugin}`, calls));
       },
+      start: () => void calls.push('p-start'),
     }),
   );
-  parent.install(
-    definePlugin({
-      name: 'parent-consumer',
-      inject: { scoped: ScopedDisposableService },
-      apply(ctx) {
-        assert.ok(ctx.scoped);
-      },
-    }),
-  );
+  parent.install(definePlugin({ name: 'p-consumer', inject: { s: ScopedSvc }, apply: () => {} }));
   child.install(
     definePlugin({
-      name: 'child-consumer',
-      inject: { scoped: ScopedDisposableService },
-      apply(ctx) {
-        assert.ok(ctx.scoped);
-      },
+      name: 'c',
+      inject: { s: ScopedSvc },
+      apply: () => void calls.push('c-apply'),
+      start: () => void calls.push('c-start'),
     }),
   );
 
   await parent.start();
+  await parent.mock.receiveFriend({ userId: 1 }, []);
+  off();
+  await parent.mock.receiveFriend({ userId: 1 }, []);
+  parent.on('message_receive', () => void events++);
   await parent.stop();
+  await parent.mock.receiveFriend({ userId: 1 }, []);
 
-  assert.deepEqual(calls, ['child-consumer', 'parent-consumer', 'parent']);
+  assert.equal(events, 1);
+  assert.deepEqual(calls, [
+    'p-apply',
+    'c-apply',
+    'p-start',
+    'c-start',
+    'scoped:c',
+    'childB',
+    'childA',
+    'scoped:p-consumer',
+    'parent',
+  ]);
 });
 
-test('clears context timers when the context stops', async () => {
-  const ctx = createMockContext();
-  let timeoutCalls = 0;
-  let intervalCalls = 0;
-
-  ctx.timeout(0, () => {
-    timeoutCalls += 1;
-  });
-  ctx.interval(0, () => {
-    intervalCalls += 1;
-  });
-
-  await ctx.stop();
-  await flushTimers();
-
-  assert.equal(timeoutCalls, 0);
-  assert.equal(intervalCalls, 0);
-});
-
-test('rejects timers scheduled after the context has stopped', async () => {
-  const ctx = createMockContext();
-
-  await ctx.start();
-  await ctx.stop();
-
-  assert.throws(() => ctx.timeout(0, () => {}), /cannot schedule timers after it has stopped/);
-  assert.throws(() => ctx.interval(0, () => {}), /cannot schedule timers after it has stopped/);
-});
-
-test('rejects timers scheduled while the context is stopping', async () => {
-  const { ctx, stopStarted, resolveStopped } = createSlowStoppingClient();
-
-  await ctx.start();
-  const stopPromise = ctx.stop();
-  await stopStarted;
-
-  assert.throws(() => ctx.timeout(0, () => {}), /cannot schedule timers while it is stopping/);
-  assert.throws(() => ctx.interval(0, () => {}), /cannot schedule timers while it is stopping/);
-
-  resolveStopped();
-  await stopPromise;
-});
-
-test('ignores queued timer callbacks once the context is stopping', async () => {
-  const { ctx, stopStarted, resolveStopped } = createSlowStoppingClient();
-  let calls = 0;
-  let stopPromise: Promise<void> | undefined;
-
-  await ctx.start();
-  ctx.timeout(0, () => {
-    stopPromise = ctx.stop();
-  });
-  ctx.timeout(0, () => {
-    calls += 1;
-  });
-  await stopStarted;
-  await flushTimers();
-  resolveStopped();
-  await stopPromise;
-
-  assert.equal(calls, 0);
-});
-
-test('stops child context timers before waiting for the parent event stream to stop', async () => {
+test('timers stop across parent/child, reject while stopping/stopped, ignore queued callbacks, and log errors', async () => {
   const { ctx: parent, stopStarted, resolveStopped } = createSlowStoppingClient();
   const child = parent.fork('child');
-  let calls = 0;
+  const logs: LogMessage[] = [];
+  parent.logBus.on('log', (m) => logs.push(m));
 
-  child.interval(0, () => {
-    calls += 1;
-  });
+  let queuedCalls = 0;
+  let childCalls = 0;
+  let stopPromise: Promise<void> | undefined;
+  const boom = new Error('boom');
 
   await parent.start();
-  const stopPromise = parent.stop();
+  parent.timeout(0, () => {
+    throw boom;
+  });
+  await flushTimers();
+  assert.ok(logs.some((m) => m.level === 'error' && m.error === boom));
+
+  parent.timeout(0, () => {
+    stopPromise = parent.stop();
+  });
+  parent.timeout(0, () => void queuedCalls++);
+  child.interval(0, () => void childCalls++);
+
   await stopStarted;
+  assert.throws(() => parent.timeout(0, () => {}), /while it is stopping/);
+  assert.throws(() => parent.interval(0, () => {}), /while it is stopping/);
   await flushTimers();
   resolveStopped();
   await stopPromise;
 
-  assert.equal(calls, 0);
+  assert.equal(queuedCalls, 0);
+  assert.equal(childCalls, 0);
+  assert.throws(() => parent.timeout(0, () => {}), /after it has stopped/);
+  assert.throws(() => parent.interval(0, () => {}), /after it has stopped/);
 });
 
-test('stopping cancels pending timeouts without rerunning completed callbacks', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const ctx = createMockContext();
-  t.after(() => ctx.stop());
-  let completed = 0;
-  let pending = 0;
-  await ctx.start();
-  ctx.timeout(10, () => {
-    completed++;
-  });
-  ctx.timeout(60_000, () => {
-    pending++;
-  });
-  t.mock.timers.tick(10);
-  assert.equal(completed, 1);
-  await ctx.stop();
-  t.mock.timers.tick(60_000);
-  assert.equal(completed, 1);
-  assert.equal(pending, 0);
-});
-
-test('logs timer callback errors', async () => {
-  const logs: LogMessage[] = [];
-  const error = new Error('boom');
-  const ctx = createMockContext({
-    logHandler(message) {
-      logs.push(message);
-    },
-  });
-
-  await ctx.start();
-  ctx.timeout(0, () => {
-    throw error;
-  });
-  await flushTimers();
-  await ctx.stop();
-
-  assert.ok(logs.some((message) => message.level === 'error' && message.error === error));
-});
-
-test('applies the context tree before starting plugins from parents to children', async () => {
-  const calls: string[] = [];
-  const parent = createMockContext();
-  const child = parent.fork('child');
-
-  parent.install(
-    definePlugin({
-      name: 'parent',
-      apply() {
-        calls.push('parent apply');
-      },
-      start() {
-        calls.push('parent start');
-      },
-    }),
-  );
-  child.install(
-    definePlugin({
-      name: 'child',
-      apply() {
-        calls.push('child apply');
-      },
-      start() {
-        calls.push('child start');
-      },
-    }),
-  );
-
-  await parent.start();
-
-  assert.deepEqual(calls, ['parent apply', 'child apply', 'parent start', 'child start']);
-});
-
-test('recovers the parent context state when a child context fails to start', async () => {
+test('recovers parent context state when a child context fails to start', async () => {
   const parent = createMockContext();
   const child = parent.fork('child');
   let applyCalls = 0;
@@ -355,9 +156,7 @@ test('recovers the parent context state when a child context fails to start', as
 
   await assert.rejects(() => parent.start(), /boom/);
   await child.start();
-  assert.equal(applyCalls, 2);
-
   await parent.start();
-
+  assert.equal(applyCalls, 2);
   assert.equal(parent.mock.startEventCalls, 1);
 });

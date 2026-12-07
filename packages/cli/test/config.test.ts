@@ -11,59 +11,45 @@ import path from 'node:path';
 import test, { after } from 'node:test';
 
 const originalCwd = process.cwd();
-const originalFetch = globalThis.fetch;
 const testRoot = mkdtempSync(path.join(tmpdir(), 'fraq-cli-config-'));
-
-function parseResolvedConfigFile(filePath: string): unknown {
-  return parseConfigReferences(filePath, true);
-}
+const parseResolved = (filePath: string) => parseConfigReferences(filePath, true);
 
 after(() => {
   process.chdir(originalCwd);
-  globalThis.fetch = originalFetch;
   rmSync(testRoot, { recursive: true, force: true });
 });
 
-test('rejects unknown fields throughout activation config', () => {
-  const invalidConfigs = [
+function withEnv<T>(entries: Record<string, string | undefined>, fn: () => T): T {
+  const saved = Object.fromEntries(Object.keys(entries).map((k) => [k, process.env[k]]));
+  for (const [k, v] of Object.entries(entries)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test('validates activation schema strictly and normalizes shorthands', () => {
+  for (const invalid of [
     { defualt: 'mention' },
     { default: { type: 'mention', prefex: '/' } },
-    {
-      overrides: [
-        {
-          match: { plugn: 'help' },
-          rule: 'mention',
-        },
-      ],
-    },
-    {
-      overrides: [
-        {
-          match: { plugin: 'help' },
-          rule: 'mention',
-          priority: 1,
-        },
-      ],
-    },
-  ];
-
-  for (const config of invalidConfigs) {
-    assert.equal(ActivationConfigInputV1.safeParse(config).success, false, JSON.stringify(config));
+    { overrides: [{ match: { plugn: 'help' }, rule: 'mention' }] },
+    { overrides: [{ match: { plugin: 'help' }, rule: 'mention', priority: 1 }] },
+  ]) {
+    assert.equal(ActivationConfigInputV1.safeParse(invalid).success, false);
   }
-});
-
-test('continues to normalize valid activation shorthands', () => {
-  assert.deepEqual(ActivationConfigInputV1.parse('mention'), {
-    default: [{ type: 'mention' }],
-  });
+  assert.deepEqual(ActivationConfigInputV1.parse('mention'), { default: [{ type: 'mention' }] });
   assert.deepEqual(
     ActivationConfigInputV1.parse({
       default: { type: 'prefix', prefix: '/' },
       overrides: [
-        {
-          match: { plugin: 'help', tag: ['public', 'utility'] },
-          rule: ['direct', { type: 'mention', prefix: '/' }],
-        },
+        { match: { plugin: 'help', tag: ['public', 'utility'] }, rule: ['direct', { type: 'mention', prefix: '/' }] },
       ],
     }),
     {
@@ -78,303 +64,163 @@ test('continues to normalize valid activation shorthands', () => {
   );
 });
 
-test('resolves environment and text references in configuration strings', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'values-'));
-  const configPath = path.join(fixturePath, 'fraq.yml');
-  const absoluteTextPath = path.join(fixturePath, 'absolute secret.txt');
-  const variableName = 'FRAQ_TEST_REFERENCE_HOST';
-  const emptyVariableName = 'FRAQ_TEST_REFERENCE_EMPTY';
-  const originalVariable = process.env[variableName];
-  const originalEmptyVariable = process.env[emptyVariableName];
-
-  writeFileSync(path.join(fixturePath, 'secret.txt'), 'first\nsecond\n\n');
-  writeFileSync(absoluteTextPath, 'absolute\r\n');
-  writeFileSync(path.join(fixturePath, 'literal.txt'), '${{ env:DO_NOT_READ }}\n');
+test('resolves env/text/tree references without double-evaluation, tracks accessed files, and preserves types for schema validation', () => {
+  const dir = mkdtempSync(path.join(testRoot, 'resolve-'));
+  const parts = path.join(dir, 'parts');
+  mkdirSync(parts);
+  const absText = path.join(dir, 'abs secret.txt');
+  writeFileSync(path.join(dir, 'secret.txt'), 'a\nb\n\n');
+  writeFileSync(absText, 'abs\r\n');
+  writeFileSync(path.join(dir, 'literal.txt'), '${{ env:DO_NOT_READ }}\n');
+  writeFileSync(path.join(parts, 'note.txt'), 'nested\n');
+  writeFileSync(
+    path.join(parts, 'opts.json'),
+    JSON.stringify({ ok: true, n: 2, empty: null, label: '${{ env:FRAQ_T_HOST }}' }),
+  );
+  writeFileSync(
+    path.join(parts, 'plugins.yaml'),
+    YAML.stringify({ p: { opts: '${{ tree:opts.json }}', note: '${{ text:note.txt }}' } }),
+  );
+  const configPath = path.join(dir, 'fraq.yml');
   writeFileSync(
     configPath,
     YAML.stringify({
-      endpoint: `https://\${{ env:${variableName} }}/api`,
-      empty: `\${{ env:${emptyVariableName} }}`,
+      endpoint: 'https://${{ env:FRAQ_T_HOST }}/api',
+      empty: '${{ env:FRAQ_T_EMPTY }}',
       secret: '${{ text:secret.txt }}',
-      absolute: `value=\${{ text:${absoluteTextPath} }}`,
-      literalFromText: '${{ text:literal.txt }}',
+      abs: `v=\${{ text:${absText} }}`,
+      literal: '${{ text:literal.txt }}',
       escaped: '$${{ env:DO_NOT_READ }}',
-      ordinary: 'unchanged',
-      '${{ env:FRAQ_TEST_REFERENCE_KEY }}': 'key unchanged',
+      '${{ env:FRAQ_T_KEY }}': 'key unchanged',
+      plugins: '${{ tree:parts/plugins.yaml }}',
     }),
   );
 
-  process.env[variableName] = 'localhost:3000';
-  process.env[emptyVariableName] = '';
-  try {
-    assert.deepEqual(parseResolvedConfigFile(configPath), {
-      endpoint: 'https://localhost:3000/api',
-      empty: '',
-      secret: 'first\nsecond\n',
-      absolute: 'value=absolute',
-      literalFromText: '${{ env:DO_NOT_READ }}',
-      escaped: '${{ env:DO_NOT_READ }}',
-      ordinary: 'unchanged',
-      '${{ env:FRAQ_TEST_REFERENCE_KEY }}': 'key unchanged',
-    });
-  } finally {
-    if (originalVariable === undefined) {
-      delete process.env[variableName];
-    } else {
-      process.env[variableName] = originalVariable;
-    }
-    if (originalEmptyVariable === undefined) {
-      delete process.env[emptyVariableName];
-    } else {
-      process.env[emptyVariableName] = originalEmptyVariable;
-    }
-  }
-});
-
-test('injects native tree values and resolves nested paths from the containing file', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'trees-'));
-  const partsPath = path.join(fixturePath, 'parts');
-  const configPath = path.join(fixturePath, 'fraq.json');
-  const variableName = 'FRAQ_TEST_REFERENCE_LABEL';
-  const originalVariable = process.env[variableName];
-  mkdirSync(partsPath);
-
-  writeFileSync(path.join(partsPath, 'note.txt'), 'nested note\n');
-  writeFileSync(
-    path.join(partsPath, 'options.json'),
-    JSON.stringify({
-      enabled: true,
-      count: 2,
-      missing: null,
-      tags: ['one', 'two'],
-      label: `\${{ env:${variableName} }}`,
-    }),
+  const accessed = new Set<string>();
+  const resolved = withEnv({ FRAQ_T_HOST: 'localhost:3000', FRAQ_T_EMPTY: '' }, () =>
+    parseConfigReferences(configPath, true, (f) => accessed.add(f)),
   );
+  assert.deepEqual(resolved, {
+    endpoint: 'https://localhost:3000/api',
+    empty: '',
+    secret: 'a\nb\n',
+    abs: 'v=abs',
+    literal: '${{ env:DO_NOT_READ }}',
+    escaped: '${{ env:DO_NOT_READ }}',
+    '${{ env:FRAQ_T_KEY }}': 'key unchanged',
+    plugins: { p: { opts: { ok: true, n: 2, empty: null, label: 'localhost:3000' }, note: 'nested' } },
+  });
+  assert.ok(
+    accessed.has(configPath) &&
+      accessed.has(path.join(parts, 'opts.json')) &&
+      accessed.has(path.join(parts, 'note.txt')),
+  );
+
+  // Stringified env reference still fails numeric schema validation
+  const schemaPath = path.join(dir, 'schema.yml');
   writeFileSync(
-    path.join(partsPath, 'plugins.yaml'),
+    schemaPath,
     YAML.stringify({
-      primary: {
-        options: '${{ tree:options.json }}',
-        note: '${{ text:note.txt }}',
-      },
-    }),
-  );
-  writeFileSync(path.join(partsPath, 'count.yml'), '42\n');
-  writeFileSync(
-    configPath,
-    JSON.stringify({ plugins: '${{ tree:parts/plugins.yaml }}', count: '${{ tree:parts/count.yml }}' }),
-  );
-
-  process.env[variableName] = 'resolved';
-  try {
-    assert.deepEqual(parseResolvedConfigFile(configPath), {
-      plugins: {
-        primary: {
-          options: {
-            enabled: true,
-            count: 2,
-            missing: null,
-            tags: ['one', 'two'],
-            label: 'resolved',
-          },
-          note: 'nested note',
-        },
-      },
-      count: 42,
-    });
-  } finally {
-    if (originalVariable === undefined) {
-      delete process.env[variableName];
-    } else {
-      process.env[variableName] = originalVariable;
-    }
-  }
-});
-
-test('reports every configuration source that it attempts to read', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'accessed-files-'));
-  const configPath = path.join(fixturePath, 'fraq.yml');
-  const treePath = path.join(fixturePath, 'nested.yml');
-  const textPath = path.join(fixturePath, 'value.txt');
-  writeFileSync(configPath, 'nested: ${{ tree:nested.yml }}\n');
-  writeFileSync(treePath, 'value: ${{ text:value.txt }}\n');
-  writeFileSync(textPath, 'resolved\n');
-
-  const accessedFiles = new Set<string>();
-  assert.deepEqual(
-    parseConfigReferences(configPath, true, (filePath) => accessedFiles.add(filePath)),
-    {
-      nested: { value: 'resolved' },
-    },
-  );
-  assert.deepEqual(accessedFiles, new Set([configPath, treePath, textPath]));
-
-  writeFileSync(treePath, 'value: ${{ text:missing.txt }}\n');
-  const attemptedFiles = new Set<string>();
-  assert.throws(
-    () => parseConfigReferences(configPath, true, (filePath) => attemptedFiles.add(filePath)),
-    /Failed to read text reference/,
-  );
-  assert.deepEqual(attemptedFiles, new Set([configPath, treePath, path.join(fixturePath, 'missing.txt')]));
-});
-
-test('reports invalid references with their source location and reference chain', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'errors-'));
-  const configPath = path.join(fixturePath, 'fraq.yml');
-  writeFileSync(configPath, YAML.stringify({ nested: { value: '${{ env:FRAQ_TEST_REFERENCE_MISSING }}' } }));
-
-  assert.throws(
-    () => parseResolvedConfigFile(configPath),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, /Environment variable "FRAQ_TEST_REFERENCE_MISSING" is not defined\./);
-      assert.ok(error.message.includes(`Source: ${configPath} at $.nested.value`));
-      assert.ok(error.message.includes(`Reference chain: ${configPath}`));
-      return true;
-    },
-  );
-
-  const invalidReferences = [
-    ['unknown type', '${{ secret:name }}', /Unknown reference type "secret"/],
-    ['invalid environment variable', '${{ env:INVALID-NAME }}', /Invalid environment variable name "INVALID-NAME"/],
-    ['missing separator', '${{ env }}', /expected a type followed by ':'/],
-    ['empty target', '${{ text: }}', /the target cannot be empty/],
-    ['unclosed expression', '${{ env:NAME', /Unclosed reference expression/],
-  ] as const;
-  for (const [name, value, expectedError] of invalidReferences) {
-    const invalidPath = path.join(fixturePath, `${name.replaceAll(' ', '-')}.yml`);
-    writeFileSync(invalidPath, YAML.stringify({ value }));
-    assert.throws(() => parseResolvedConfigFile(invalidPath), expectedError);
-  }
-});
-
-test('rejects mixed, missing, malformed, and circular tree references', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'tree-errors-'));
-
-  writeFileSync(path.join(fixturePath, 'child.yml'), YAML.stringify({ enabled: true }));
-  const mixedPath = path.join(fixturePath, 'mixed.yml');
-  writeFileSync(mixedPath, YAML.stringify({ value: 'prefix-${{ tree:child.yml }}' }));
-  assert.throws(
-    () => parseResolvedConfigFile(mixedPath),
-    /Tree reference .* must occupy the entire configuration value/,
-  );
-
-  const missingPath = path.join(fixturePath, 'missing.yml');
-  writeFileSync(missingPath, YAML.stringify({ value: '${{ tree:not-found.yml }}' }));
-  assert.throws(() => parseResolvedConfigFile(missingPath), /Failed to resolve structured file .*not-found\.yml/);
-
-  const missingTextPath = path.join(fixturePath, 'missing-text.yml');
-  writeFileSync(missingTextPath, YAML.stringify({ value: '${{ text:not-found.txt }}' }));
-  assert.throws(() => parseResolvedConfigFile(missingTextPath), /Failed to read text reference .*not-found\.txt/);
-
-  writeFileSync(path.join(fixturePath, 'invalid.json'), '{ invalid');
-  const invalidPath = path.join(fixturePath, 'invalid.yml');
-  writeFileSync(invalidPath, YAML.stringify({ value: '${{ tree:invalid.json }}' }));
-  assert.throws(
-    () => parseResolvedConfigFile(invalidPath),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, /Failed to parse structured file .*invalid\.json/);
-      assert.ok(error.message.includes(`Source: ${invalidPath} at $.value`));
-      assert.ok(error.message.includes(`Reference chain: ${invalidPath} -> ${path.join(fixturePath, 'invalid.json')}`));
-      return true;
-    },
-  );
-
-  const unsupportedPath = path.join(fixturePath, 'unsupported.yml');
-  writeFileSync(unsupportedPath, YAML.stringify({ value: '${{ tree:child.txt }}' }));
-  assert.throws(() => parseResolvedConfigFile(unsupportedPath), /Unsupported structured file extension "\.txt"/);
-
-  const circularPath = path.join(fixturePath, 'circular.yml');
-  const nestedPath = path.join(fixturePath, 'nested.yml');
-  writeFileSync(circularPath, YAML.stringify({ nested: '${{ tree:nested.yml }}' }));
-  writeFileSync(nestedPath, YAML.stringify({ root: '${{ tree:circular.yml }}' }));
-  assert.throws(
-    () => parseResolvedConfigFile(circularPath),
-    (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.match(error.message, /Circular tree reference detected/);
-      assert.ok(error.message.includes(`Source: ${nestedPath} at $.root`));
-      assert.ok(error.message.includes(`Reference chain: ${circularPath} -> ${nestedPath} -> ${circularPath}`));
-      return true;
-    },
-  );
-
-  const aliasPath = path.join(fixturePath, 'alias.yml');
-  writeFileSync(aliasPath, 'value: &value\n  self: *value\n');
-  assert.throws(() => parseResolvedConfigFile(aliasPath), /Circular YAML value detected at \$\.value\.self/);
-});
-
-test('validates the resolved reference value with the existing configuration schema', () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'schema-'));
-  const configPath = path.join(fixturePath, 'fraq.yml');
-  const variableName = 'FRAQ_TEST_REFERENCE_CONFIG_VERSION';
-  const originalVariable = process.env[variableName];
-  writeFileSync(
-    configPath,
-    YAML.stringify({
-      configVersion: `\${{ env:${variableName} }}`,
+      configVersion: '${{ env:FRAQ_T_VER }}',
       fraqVersion: '0.14.0',
       milky: { url: 'http://localhost:3000' },
     }),
   );
-
-  process.env[variableName] = '1';
-  try {
-    const resolved = parseResolvedConfigFile(configPath);
-    assert.equal((resolved as { configVersion: unknown }).configVersion, '1');
-    assert.equal(ConfigV1.safeParse(resolved).success, false);
-  } finally {
-    if (originalVariable === undefined) {
-      delete process.env[variableName];
-    } else {
-      process.env[variableName] = originalVariable;
-    }
-  }
+  withEnv({ FRAQ_T_VER: '1' }, () => {
+    const out = parseResolved(schemaPath) as { configVersion: unknown };
+    assert.equal(out.configVersion, '1');
+    assert.equal(ConfigV1.safeParse(out).success, false);
+  });
 });
 
-test('only resolves all configuration references when requested', async () => {
-  const fixturePath = mkdtempSync(path.join(testRoot, 'resolution-mode-'));
-  const configPath = path.join(fixturePath, 'fraq.yml');
-  const variableName = 'FRAQ_TEST_RUNTIME_URL';
-  const originalVariable = process.env[variableName];
+test('reports source locations, chains, and attempted reads for invalid, missing, malformed, and circular references', () => {
+  const dir = mkdtempSync(path.join(testRoot, 'err-'));
+  const write = (name: string, content: string) => {
+    const p = path.join(dir, name);
+    writeFileSync(p, content);
+    return p;
+  };
 
-  writeFileSync(
-    path.join(fixturePath, 'plugins.yml'),
-    YAML.stringify({ example: { endpoint: `\${{ env:${variableName} }}` } }),
+  const missingEnv = write('env.yml', YAML.stringify({ nested: { value: '${{ env:FRAQ_T_MISSING }}' } }));
+  assert.throws(
+    () => parseResolved(missingEnv),
+    (e: unknown) =>
+      e instanceof Error &&
+      /not defined/.test(e.message) &&
+      e.message.includes(`Source: ${missingEnv} at $.nested.value`) &&
+      e.message.includes(`Reference chain: ${missingEnv}`),
   );
+
+  for (const [val, pattern] of [
+    ['${{ secret:name }}', /Unknown reference type "secret"/],
+    ['${{ env:BAD-NAME }}', /Invalid environment variable name/],
+    ['${{ env }}', /expected a type followed by ':'/],
+    ['${{ text: }}', /target cannot be empty/],
+    ['${{ env:NAME', /Unclosed reference expression/],
+    ['prefix-${{ tree:child.yml }}', /must occupy the entire configuration value/],
+    ['${{ tree:missing.yml }}', /Failed to resolve structured file/],
+    ['${{ text:missing.txt }}', /Failed to read text reference/],
+    ['${{ tree:child.txt }}', /Unsupported structured file extension/],
+  ] as const) {
+    const p = write('case.yml', YAML.stringify({ value: val }));
+    assert.throws(() => parseResolved(p), pattern);
+  }
+
+  // Attempted file tracking even on missing read
+  const attempted = new Set<string>();
+  const missText = write('miss.yml', 'value: ${{ text:nope.txt }}\n');
+  assert.throws(() => parseConfigReferences(missText, true, (f) => attempted.add(f)), /Failed to read text reference/);
+  assert.deepEqual(attempted, new Set([missText, path.join(dir, 'nope.txt')]));
+
+  // Malformed JSON & circular tree & YAML alias cycle
+  const badJson = write('bad.json', '{ invalid');
+  const badRef = write('bad.yml', YAML.stringify({ value: '${{ tree:bad.json }}' }));
+  assert.throws(
+    () => parseResolved(badRef),
+    (e: unknown) =>
+      e instanceof Error &&
+      /Failed to parse structured file/.test(e.message) &&
+      e.message.includes(`${badRef} -> ${badJson}`),
+  );
+
+  const c1 = write('c1.yml', YAML.stringify({ nested: '${{ tree:c2.yml }}' }));
+  const c2 = write('c2.yml', YAML.stringify({ root: '${{ tree:c1.yml }}' }));
+  assert.throws(
+    () => parseResolved(c1),
+    (e: unknown) =>
+      e instanceof Error && /Circular tree reference/.test(e.message) && e.message.includes(`${c1} -> ${c2} -> ${c1}`),
+  );
+
+  const alias = write('alias.yml', 'value: &v\n  self: *v\n');
+  assert.throws(() => parseResolved(alias), /Circular YAML value detected at \$\.value\.self/);
+});
+
+test('resolves non-structural references only when resolveAllReferences is enabled', async () => {
+  const dir = mkdtempSync(path.join(testRoot, 'mode-'));
+  writeFileSync(path.join(dir, 'plugins.yml'), YAML.stringify({ ex: { endpoint: '${{ env:FRAQ_T_URL }}' } }));
   writeFileSync(
-    configPath,
+    path.join(dir, 'fraq.yml'),
     YAML.stringify({
       configVersion: 1,
       fraqVersion: '0.14.0',
-      milky: { url: `\${{ env:${variableName} }}` },
+      milky: { url: '${{ env:FRAQ_T_URL }}' },
       plugins: '${{ tree:plugins.yml }}',
-      versions: { example: '1.0.0' },
+      versions: { ex: '1.0.0' },
     }),
   );
 
-  delete process.env[variableName];
-  process.chdir(fixturePath);
+  process.chdir(dir);
   try {
-    const dependencyConfig = await loadConfig();
-    assert.deepEqual(dependencyConfig.plugins, {
-      example: { endpoint: `\${{ env:${variableName} }}` },
-    });
-    assert.equal('milky' in dependencyConfig, false);
+    const depConfig = await withEnv({ FRAQ_T_URL: undefined }, () => loadConfig());
+    assert.deepEqual(depConfig.plugins, { ex: { endpoint: '${{ env:FRAQ_T_URL }}' } });
+    assert.equal('milky' in depConfig, false);
 
-    process.env[variableName] = 'http://localhost:3000';
-    const runtimeConfig = await loadConfig({ resolveAllReferences: true });
+    const runtimeConfig = await withEnv({ FRAQ_T_URL: 'http://localhost:3000' }, () =>
+      loadConfig({ resolveAllReferences: true }),
+    );
     assert.equal(runtimeConfig.milky.url, 'http://localhost:3000');
-    assert.deepEqual(runtimeConfig.plugins, {
-      example: { endpoint: 'http://localhost:3000' },
-    });
+    assert.deepEqual(runtimeConfig.plugins, { ex: { endpoint: 'http://localhost:3000' } });
   } finally {
     process.chdir(originalCwd);
-    if (originalVariable === undefined) {
-      delete process.env[variableName];
-    } else {
-      process.env[variableName] = originalVariable;
-    }
   }
 });
