@@ -245,12 +245,24 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
             : undefined,
         };
         this.plugins = new PluginRegistry(context, this.services, this.path, registryOptions);
-        this.lifecycle = new LifecycleManager(name, this.plugins, this.services, this.subsystems, async () => {
-          await this.unwire?.();
-          this.unwire = undefined;
-        });
-        parent?.lifecycle.addChild(this.lifecycle);
+        this.lifecycle = new LifecycleManager(
+          name,
+          this.plugins,
+          this.services,
+          this.subsystems,
+          async () => {
+            await this.unwire?.();
+            this.unwire = undefined;
+          },
+          () => {
+            parent?.lifecycle.removeChild(this.lifecycle);
+            if (parent?.children.get(name) === this) {
+              parent.children.delete(name);
+            }
+          },
+        );
         this.unwire = wireContext?.({ context, systems: this.systems }) ?? undefined;
+        parent?.lifecycle.addChild(this.lifecycle);
       }
 
       get state(): ContextState {
@@ -289,6 +301,13 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
       }
 
       fork(name: string, options?: ForkOptions): Context {
+        const state = this.lifecycle.state;
+        if (state === 'stopping') {
+          throw new Error(`Context "${this.name}" cannot fork while it is stopping.`);
+        }
+        if (state === 'stopped') {
+          throw new Error(`Context "${this.name}" cannot fork after it has stopped.`);
+        }
         const existing = this.children.get(name);
         if (existing) {
           if (options !== undefined) {

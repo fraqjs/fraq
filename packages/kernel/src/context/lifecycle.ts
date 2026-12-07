@@ -1,17 +1,13 @@
-import type { InstalledPlugin, PluginRegistry } from './plugins';
+import type { PluginRegistry } from './plugins';
 import type { ServiceRegistry } from './services';
 import type { SubsystemRegistry } from './subsystems';
 
 export type ContextState = 'idle' | 'starting' | 'started' | 'stopping' | 'stopped';
 
-type AppliedContextPlugins<C extends object> = {
-  lifecycle: LifecycleManager<C>;
-  sortedPlugins: InstalledPlugin<C>[];
-};
-
 export class LifecycleManager<C extends object> {
   private readonly children = new Set<LifecycleManager<C>>();
   private currentState: ContextState = 'idle';
+  private subsystemsStarted = false;
   private startPromise?: Promise<void>;
   private stopPromise?: Promise<void>;
 
@@ -21,6 +17,7 @@ export class LifecycleManager<C extends object> {
     private readonly services: ServiceRegistry<C>,
     private readonly subsystems: SubsystemRegistry,
     private readonly unwire: () => void | Promise<void>,
+    private readonly onStopped?: () => void,
   ) {}
 
   get state(): ContextState {
@@ -29,6 +26,10 @@ export class LifecycleManager<C extends object> {
 
   addChild(child: LifecycleManager<C>): void {
     this.children.add(child);
+  }
+
+  removeChild(child: LifecycleManager<C>): void {
+    this.children.delete(child);
   }
 
   async start(): Promise<void> {
@@ -47,11 +48,26 @@ export class LifecycleManager<C extends object> {
     }
 
     this.currentState = 'starting';
-    this.startPromise = this.startInternal();
+    const startingContexts: LifecycleManager<C>[] = [];
+    let resolveStart!: () => void;
+    let rejectStart!: (error: unknown) => void;
+    const startPromise = new Promise<void>((resolve, reject) => {
+      resolveStart = resolve;
+      rejectStart = reject;
+    });
+    this.startPromise = startPromise;
+    this.startInternal(startingContexts, startPromise).then(resolveStart, rejectStart);
     try {
-      await this.startPromise;
+      await startPromise;
     } finally {
-      this.startPromise = undefined;
+      for (const lifecycle of startingContexts) {
+        if (lifecycle.startPromise === startPromise) {
+          lifecycle.startPromise = undefined;
+        }
+      }
+      if (this.startPromise === startPromise) {
+        this.startPromise = undefined;
+      }
     }
   }
 
@@ -61,7 +77,11 @@ export class LifecycleManager<C extends object> {
     }
     let stateAfterStart: ContextState = this.currentState;
     if (stateAfterStart === 'starting') {
-      await this.startPromise;
+      try {
+        await this.startPromise;
+      } catch {
+        // Proceed with cleanup even when the in-flight startup failed.
+      }
       stateAfterStart = this.currentState as ContextState;
     }
     if (stateAfterStart === 'stopped') {
@@ -79,22 +99,28 @@ export class LifecycleManager<C extends object> {
     } finally {
       this.currentState = 'stopped';
       this.stopPromise = undefined;
+      this.onStopped?.();
     }
   }
 
-  private async startInternal(): Promise<void> {
-    const appliedContextPlugins: AppliedContextPlugins<C>[] = [];
-    const startingContexts: LifecycleManager<C>[] = [];
+  private async startInternal(startingContexts: LifecycleManager<C>[], rootStartPromise: Promise<void>): Promise<void> {
+    const appliedContexts: LifecycleManager<C>[] = [];
+    const activatedContexts: LifecycleManager<C>[] = [];
     try {
-      await this.recursiveApplyPlugins(appliedContextPlugins, startingContexts);
-      for (const { lifecycle, sortedPlugins } of appliedContextPlugins) {
-        await lifecycle.plugins.start(sortedPlugins);
+      await this.recursiveApplyPlugins(appliedContexts, startingContexts, rootStartPromise);
+      for (const lifecycle of appliedContexts) {
+        await lifecycle.plugins.start();
       }
-      for (const { lifecycle } of appliedContextPlugins) {
+      for (const lifecycle of appliedContexts) {
         lifecycle.currentState = 'started';
+        activatedContexts.push(lifecycle);
         await lifecycle.subsystems.activate();
       }
     } catch (error) {
+      for (const lifecycle of activatedContexts.toReversed()) {
+        lifecycle.currentState = 'idle';
+        await lifecycle.subsystems.deactivate();
+      }
       for (const lifecycle of startingContexts) {
         if (lifecycle.currentState === 'starting' || lifecycle.currentState === 'started') {
           lifecycle.currentState = 'idle';
@@ -133,13 +159,14 @@ export class LifecycleManager<C extends object> {
   }
 
   private async recursiveApplyPlugins(
-    appliedContextPlugins: AppliedContextPlugins<C>[],
+    appliedContexts: LifecycleManager<C>[],
     startingContexts: LifecycleManager<C>[],
+    rootStartPromise: Promise<void>,
   ): Promise<void> {
     if (this.currentState === 'started') {
       return;
     }
-    if (this.currentState === 'starting' && this.startPromise) {
+    if (this.currentState === 'starting' && this.startPromise && this.startPromise !== rootStartPromise) {
       await this.startPromise;
       return;
     }
@@ -151,15 +178,19 @@ export class LifecycleManager<C extends object> {
     }
     if (this.currentState === 'idle') {
       this.currentState = 'starting';
+      this.startPromise = rootStartPromise;
     }
     startingContexts.push(this);
 
-    await this.subsystems.start();
-    const sortedPlugins = await this.plugins.apply();
-    appliedContextPlugins.push({ lifecycle: this, sortedPlugins });
+    if (!this.subsystemsStarted) {
+      await this.subsystems.start();
+      this.subsystemsStarted = true;
+    }
+    await this.plugins.apply();
+    appliedContexts.push(this);
 
     for (const child of this.children) {
-      await child.recursiveApplyPlugins(appliedContextPlugins, startingContexts);
+      await child.recursiveApplyPlugins(appliedContexts, startingContexts, rootStartPromise);
     }
   }
 }

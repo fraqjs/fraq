@@ -9,6 +9,8 @@ export type InstalledPlugin<C extends object> = {
   args: ParameterList;
   proxy?: C;
   scope?: ServiceResolutionScope<C>;
+  applied?: boolean;
+  started?: boolean;
 };
 
 export interface PluginRegistryOptions<C extends object> {
@@ -67,6 +69,7 @@ function createUnresolvablePluginError<C extends object>(pending: InstalledPlugi
 
 export class PluginRegistry<C extends object> {
   private readonly plugins: InstalledPlugin<C>[] = [];
+  private readonly appliedOrder: InstalledPlugin<C>[] = [];
 
   constructor(
     private readonly context: C,
@@ -79,7 +82,7 @@ export class PluginRegistry<C extends object> {
     this.plugins.push({ plugin: plugin as AnyPlugin<C>, args });
   }
 
-  async apply(): Promise<InstalledPlugin<C>[]> {
+  async apply(): Promise<void> {
     const sortedPlugins = this.sortPlugins();
     for (const installedPlugin of sortedPlugins) {
       const { plugin, args } = installedPlugin;
@@ -91,18 +94,22 @@ export class PluginRegistry<C extends object> {
           throw new Error(`${plugin.name} declares service ${service.name} but did not provide it.`);
         }
       }
+      installedPlugin.applied = true;
+      this.appliedOrder.push(installedPlugin);
     }
-    return sortedPlugins;
   }
 
-  async start(sortedPlugins: InstalledPlugin<C>[]): Promise<void> {
-    for (const installedPlugin of sortedPlugins) {
-      const { plugin } = installedPlugin;
-      if (!plugin.start) {
+  async start(): Promise<void> {
+    for (const installedPlugin of this.appliedOrder) {
+      if (installedPlugin.started) {
         continue;
       }
-      this.options.starting?.(this.context, plugin);
-      await plugin.start(this.getPluginContext(installedPlugin));
+      const { plugin } = installedPlugin;
+      if (plugin.start) {
+        this.options.starting?.(this.context, plugin);
+        await plugin.start(this.getPluginContext(installedPlugin));
+      }
+      installedPlugin.started = true;
     }
   }
 
@@ -120,7 +127,7 @@ export class PluginRegistry<C extends object> {
       }
     }
 
-    const pending = [...this.plugins];
+    const pending = this.plugins.filter((installedPlugin) => !installedPlugin.applied);
     const sorted: InstalledPlugin<C>[] = [];
     const available = new Set(this.services.collectAvailableServiceTokens().map(({ key }) => key));
     while (pending.length > 0) {
