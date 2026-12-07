@@ -44,20 +44,29 @@ export type RouteMatchResult =
   | { type: 'rawPattern'; path: string[]; rawPattern: RawPattern<Pattern>; params: any; activation?: RouteActivation };
 
 export class Router {
-  private entries: RouteEntry[] = [];
-  private groups = new Map<string, Router>();
-  private activationResolver: RouteActivationResolver = defaultRouteActivationResolver;
+  private state: {
+    entries: RouteEntry[];
+    groups: Map<string, Router>;
+    activationResolver: RouteActivationResolver;
+  } = {
+    entries: [],
+    groups: new Map(),
+    activationResolver: defaultRouteActivationResolver,
+  };
   private scopeMeta?: RouteMeta;
 
+  getActivationResolver(): RouteActivationResolver {
+    return this.state.activationResolver;
+  }
+
   setActivationResolver(resolver: RouteActivationResolver): this {
-    this.activationResolver = resolver;
+    this.state.activationResolver = resolver;
     return this;
   }
 
   withMeta(meta: RouteMeta): Router {
     const router = new Router();
-    router.entries = this.entries;
-    router.groups = this.groups;
+    router.state = this.state;
     router.scopeMeta = mergeRouteMeta(this.scopeMeta, meta);
     return router;
   }
@@ -75,7 +84,7 @@ export class Router {
     this.validatePattern(scopedCommand.pattern);
     this.resolveAliasConflicts(scopedCommand);
     // @ts-expect-error
-    this.entries.push({ type: 'command', command: scopedCommand });
+    this.state.entries.push({ type: 'command', command: scopedCommand });
     return this;
   }
 
@@ -92,32 +101,32 @@ export class Router {
     const scopedRawPattern = this.applyScopeMeta(rawPattern);
     this.validatePattern(scopedRawPattern.pattern, { rawPattern: true });
     // @ts-expect-error
-    this.entries.push({ type: 'rawPattern', rawPattern: scopedRawPattern });
+    this.state.entries.push({ type: 'rawPattern', rawPattern: scopedRawPattern });
     return this;
   }
 
   group(name: string): Router {
-    let router = this.groups.get(name);
+    let router = this.state.groups.get(name);
     if (!router) {
       router = new Router();
-      this.groups.set(name, router);
-      this.entries.push({ type: 'group', name, router });
+      this.state.groups.set(name, router);
+      this.state.entries.push({ type: 'group', name, router });
     }
     return this.scopeMeta ? router.withMeta(this.scopeMeta) : router;
   }
 
   filter(predicate: SessionPredicate): Router {
     const router = new Router();
-    this.entries.push({ type: 'filter', predicate: predicate, router });
+    this.state.entries.push({ type: 'filter', predicate: predicate, router });
     return this.scopeMeta ? router.withMeta(this.scopeMeta) : router;
   }
 
   routes(): RouteEntry[] {
-    return this.entries;
+    return this.state.entries;
   }
 
   aliasesOf(name: string): string[] {
-    for (const entry of this.entries) {
+    for (const entry of this.state.entries) {
       if (entry.type === 'command' && entry.command.name === name) {
         return entry.command.aliases ? [...entry.command.aliases] : [];
       }
@@ -140,7 +149,7 @@ export class Router {
       let activationInputs: RouteActivation[] = defaultActivations;
       if (branch.type === 'command' || literalActivationIndex !== -1 || branch.path.length > 0) {
         const descriptor = this.describeBranch(branch);
-        activationInputs = this.activationResolver(descriptor, session) ?? defaultActivations;
+        activationInputs = this.state.activationResolver(descriptor, session) ?? defaultActivations;
       }
 
       for (const activation of activationInputs) {
@@ -313,7 +322,7 @@ export class Router {
     path: string[],
     options: { includeHidden: boolean },
   ): IterableIterator<RouteBranch> {
-    for (const entry of this.entries) {
+    for (const entry of this.state.entries) {
       switch (entry.type) {
         case 'command':
           if (options.includeHidden || !entry.command.hidden) {
@@ -353,7 +362,7 @@ export class Router {
   }
 
   private resolveAliasConflicts<P extends Pattern>(command: Command<P>): void {
-    for (const entry of this.entries) {
+    for (const entry of this.state.entries) {
       if (entry.type !== 'command') continue;
       const existing = entry.command;
 

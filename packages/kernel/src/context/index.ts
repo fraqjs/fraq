@@ -164,19 +164,19 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
 
       readonly name: string;
       readonly path: readonly string[];
-
-      private readonly children = new Map<string, RuntimeContext>();
-      private readonly logEvents: Emitter<LogEvents>;
       readonly logger: Logger;
       readonly logBus: LogEmitter;
-      private readonly services: ServiceRegistry<Context>;
-      private readonly serviceScope: ServiceResolutionScope<Context>;
-      private readonly subsystems = new SubsystemRegistry();
-      private readonly timers: TimerRegistry;
-      private readonly systems: Subsystems;
-      private readonly plugins: PluginRegistry<Context>;
-      private readonly lifecycle: LifecycleManager<Context>;
-      private unwire?: () => void | Promise<void>;
+
+      readonly #children = new Map<string, RuntimeContext>();
+      readonly #logEvents: Emitter<LogEvents>;
+      readonly #services: ServiceRegistry<Context>;
+      readonly #serviceScope: ServiceResolutionScope<Context>;
+      readonly #subsystems = new SubsystemRegistry();
+      readonly #timers: TimerRegistry;
+      readonly #systems: Subsystems;
+      readonly #plugins: PluginRegistry<Context>;
+      readonly #lifecycle: LifecycleManager<Context>;
+      #unwire?: () => void | Promise<void>;
 
       private constructor(
         name: string,
@@ -186,29 +186,29 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
       ) {
         this.name = name;
         this.path = Object.freeze([...(parent?.path ?? []), name]);
-        this.logEvents = parent?.logEvents ?? createLogEmitter();
+        this.#logEvents = parent ? parent.#logEvents : createLogEmitter();
         this.logBus = parent?.logBus ?? {
-          on: (type, handler) => this.logEvents.on(type, handler),
-          off: (type, handler) => this.logEvents.off(type, handler),
+          on: (type, handler) => this.#logEvents.on(type, handler),
+          off: (type, handler) => this.#logEvents.off(type, handler),
         };
-        this.logger = new Logger((message) => this.logEvents.emit('log', message), `context:${name}`);
-        this.services = new ServiceRegistry(parent?.services);
+        this.logger = new Logger((message) => this.#logEvents.emit('log', message), `context:${name}`);
+        this.#services = new ServiceRegistry(parent ? parent.#services : undefined);
 
-        const getState = () => this.lifecycle.state;
-        this.timers = this.subsystems.register({
+        const getState = () => this.#lifecycle.state;
+        this.#timers = this.#subsystems.register({
           name: 'timers',
           create: () => new TimerRegistry(name, this.logger, getState),
           suspend: (timers) => timers.clear(),
         });
-        this.systems = createSubsystems({
+        this.#systems = createSubsystems({
           name,
           path: this.path,
           logger: this.logger,
           rootOptions,
           forkOptions,
-          parent: parent ? { systems: parent.systems } : undefined,
+          parent: parent ? { systems: parent.#systems } : undefined,
           getState,
-          subsystem: (definition) => this.subsystems.register(definition),
+          subsystem: (definition) => this.#subsystems.register(definition),
         });
         const builtins = createBuiltins({
           name,
@@ -216,8 +216,8 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
           logger: this.logger,
           rootOptions,
           forkOptions,
-          parent: parent ? { context: parent as unknown as Context, systems: parent.systems } : undefined,
-          systems: this.systems,
+          parent: parent ? { context: parent as unknown as Context, systems: parent.#systems } : undefined,
+          systems: this.#systems,
           getState,
         });
         for (const key of Reflect.ownKeys(builtins)) {
@@ -225,90 +225,95 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
             throw new Error(`Builtin ${String(key)} conflicts with the Kernel Context API.`);
           }
         }
-        Object.assign(this, builtins);
+        Object.defineProperties(this, Object.getOwnPropertyDescriptors(builtins));
 
         const context = this as unknown as Context;
-        this.serviceScope = { key: this, value: { context, contextPath: this.path } };
+        this.#serviceScope = { key: this, value: { context, contextPath: this.path } };
         const registryOptions: PluginRegistryOptions<Context> = {
           createContextProperties: (_context, plugin) => ({
-            ...(pluginContextOptions.create?.({ context, systems: this.systems, plugin }) ?? {}),
+            ...(pluginContextOptions.create?.({ context, systems: this.#systems, plugin }) ?? {}),
             logger: new Logger(
-              (message) => this.logEvents.emit('log', message),
+              (message) => this.#logEvents.emit('log', message),
               `plugin:${context.name ? `${context.name}/` : ''}${plugin.name}`,
             ),
           }),
           applying: pluginContextOptions.applying
-            ? (_context, plugin) => pluginContextOptions.applying?.({ context, systems: this.systems, plugin })
+            ? (_context, plugin) => pluginContextOptions.applying?.({ context, systems: this.#systems, plugin })
             : undefined,
           starting: pluginContextOptions.starting
-            ? (_context, plugin) => pluginContextOptions.starting?.({ context, systems: this.systems, plugin })
+            ? (_context, plugin) => pluginContextOptions.starting?.({ context, systems: this.#systems, plugin })
             : undefined,
         };
-        this.plugins = new PluginRegistry(context, this.services, this.path, registryOptions);
-        this.lifecycle = new LifecycleManager(
+        this.#plugins = new PluginRegistry(context, this.#services, this.path, registryOptions);
+        this.#lifecycle = new LifecycleManager(
           name,
-          this.plugins,
-          this.services,
-          this.subsystems,
+          this.#plugins,
+          this.#services,
+          this.#subsystems,
           async () => {
-            await this.unwire?.();
-            this.unwire = undefined;
+            await this.#unwire?.();
+            this.#unwire = undefined;
           },
           () => {
-            parent?.lifecycle.removeChild(this.lifecycle);
-            if (parent?.children.get(name) === this) {
-              parent.children.delete(name);
+            if (!parent) {
+              return;
+            }
+            parent.#lifecycle.removeChild(this.#lifecycle);
+            if (parent.#children.get(name) === this) {
+              parent.#children.delete(name);
             }
           },
         );
-        this.unwire = wireContext?.({ context, systems: this.systems }) ?? undefined;
-        parent?.lifecycle.addChild(this.lifecycle);
+        this.#unwire = wireContext?.({ context, systems: this.#systems }) ?? undefined;
+        if (parent) {
+          parent.#lifecycle.addChild(this.#lifecycle);
+        }
       }
 
       get state(): ContextState {
-        return this.lifecycle.state;
+        return this.#lifecycle.state;
       }
 
       timeout(delayMs: number, callback: () => void | Promise<void>): NodeJS.Timeout {
-        return this.timers.timeout(delayMs, callback);
+        return this.#timers.timeout(delayMs, callback);
       }
 
       interval(intervalMs: number, callback: () => void | Promise<void>): NodeJS.Timeout {
-        return this.timers.interval(intervalMs, callback);
+        return this.#timers.interval(intervalMs, callback);
       }
 
       install<T extends ParameterList>(plugin: PluginDefinition<Context, T>, ...args: T): void {
-        this.plugins.install(plugin, ...args);
+        this.#plugins.install(plugin, ...args);
       }
 
       provide<T extends object>(
         service: ServiceClass<T>,
         instanceOrFactory: T | ScopedServiceFactory<T, Context>,
       ): void {
-        this.services.provide(service, instanceOrFactory);
+        this.#services.provide(service, instanceOrFactory);
       }
 
       resolve<T extends object>(identifier: ServiceIdentifier<T>): T {
-        return this.services.resolve(identifier, this.serviceScope);
+        return this.#services.resolve(identifier, this.#serviceScope);
       }
 
       tryResolve<T extends object>(identifier: ServiceIdentifier<T>): T | undefined {
-        return this.services.tryResolve(identifier, this.serviceScope);
+        return this.#services.tryResolve(identifier, this.#serviceScope);
       }
 
       isProvided<T extends object>(identifier: ServiceIdentifier<T>): boolean {
-        return this.services.isProvided(identifier);
+        return this.#services.isProvided(identifier);
       }
 
       fork(name: string, options?: ForkOptions): Context {
-        const state = this.lifecycle.state;
+        const state = this.#lifecycle.state;
         if (state === 'stopping') {
           throw new Error(`Context "${this.name}" cannot fork while it is stopping.`);
         }
         if (state === 'stopped') {
           throw new Error(`Context "${this.name}" cannot fork after it has stopped.`);
         }
-        const existing = this.children.get(name);
+        const existing = this.#children.get(name);
         if (existing) {
           if (options !== undefined) {
             throw new Error(
@@ -319,16 +324,16 @@ export class ContextBuilder<RootOptions, ForkOptions, Subsystems = never, Builti
           return existing as unknown as Context;
         }
         const child = new RuntimeContext(name, undefined, options, this);
-        this.children.set(name, child);
+        this.#children.set(name, child);
         return child as unknown as Context;
       }
 
       async start(): Promise<void> {
-        await this.lifecycle.start();
+        await this.#lifecycle.start();
       }
 
       async stop(): Promise<void> {
-        await this.lifecycle.stop();
+        await this.#lifecycle.stop();
       }
     }
 

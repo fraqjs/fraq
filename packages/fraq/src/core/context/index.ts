@@ -142,13 +142,16 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
     };
   })
   .builtins<Builtins>(({ logger, rootOptions, parent, systems, getState }) => {
-    const routeActivationResolver =
+    const router = new Router().setActivationResolver(
       rootOptions?.options?.routing?.activationResolver ??
-      parent?.context.routeActivationResolver ??
-      defaultRouteActivationResolver;
+        parent?.context.routeActivationResolver ??
+        defaultRouteActivationResolver,
+    );
     return {
-      router: new Router().setActivationResolver(routeActivationResolver),
-      routeActivationResolver,
+      router,
+      get routeActivationResolver() {
+        return router.getActivationResolver();
+      },
       client: systems.apiHooks.client,
       on<K extends keyof EventMap>(type: K, handler: (event: EventMap[K]) => void | Promise<void>): () => void {
         const wrappedHandler = async (event: EventMap[K]) => {

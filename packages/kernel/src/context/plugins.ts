@@ -178,14 +178,34 @@ export class PluginRegistry<C extends object> {
     const { plugin } = installedPlugin;
     const contextProperties = this.options.createContextProperties?.(this.context, plugin);
     const injections = new Map<string, object | undefined>();
+    const boundMethods = new Map<PropertyKey, { raw: unknown; bound: unknown }>();
     const resolve = <T extends object>(identifier: ServiceIdentifier<T>) =>
       this.services.resolve(identifier, this.getPluginScope(installedPlugin));
     const tryResolve = <T extends object>(identifier: ServiceIdentifier<T>) =>
       this.services.tryResolve(identifier, this.getPluginScope(installedPlugin));
     const isProvided = (identifier: ServiceIdentifier) => this.services.isProvided(identifier);
 
+    const injectEntries = Object.entries(plugin.inject ?? {});
+    const optionalInjectEntries = Object.entries(plugin.optionalInject ?? {});
+    const seenInjectionKeys = new Set<string>();
+    for (const [key] of [...injectEntries, ...optionalInjectEntries]) {
+      if (seenInjectionKeys.has(key)) {
+        throw new Error(`Plugin "${plugin.name}" declares duplicate injection "${key}".`);
+      }
+      if (
+        key === 'resolve' ||
+        key === 'tryResolve' ||
+        key === 'isProvided' ||
+        (contextProperties && Object.hasOwn(contextProperties, key)) ||
+        key in this.context
+      ) {
+        throw new Error(`Plugin "${plugin.name}" injection "${key}" conflicts with an existing context property.`);
+      }
+      seenInjectionKeys.add(key);
+    }
+
     const proxy = new Proxy(this.context, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'resolve') {
           return resolve;
         }
@@ -201,15 +221,61 @@ export class PluginRegistry<C extends object> {
         if (typeof prop === 'string' && injections.has(prop)) {
           return injections.get(prop);
         }
-        return Reflect.get(target, prop, receiver);
+        const value = Reflect.get(target, prop, target);
+        if (typeof value === 'function') {
+          const cached = boundMethods.get(prop);
+          if (cached?.raw === value) {
+            return cached.bound;
+          }
+          const bound = value.bind(target);
+          boundMethods.set(prop, { raw: value, bound });
+          return bound;
+        }
+        return value;
+      },
+      has(target, prop) {
+        return (
+          (contextProperties !== undefined && Object.hasOwn(contextProperties, prop)) ||
+          (typeof prop === 'string' && injections.has(prop)) ||
+          Reflect.has(target, prop)
+        );
+      },
+      ownKeys(target) {
+        return [
+          ...new Set([
+            ...Reflect.ownKeys(target),
+            ...(contextProperties ? Reflect.ownKeys(contextProperties) : []),
+            ...injections.keys(),
+          ]),
+        ];
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (contextProperties && Object.hasOwn(contextProperties, prop)) {
+          const targetDesc = Reflect.getOwnPropertyDescriptor(target, prop);
+          return {
+            configurable: targetDesc ? targetDesc.configurable : true,
+            enumerable: targetDesc ? targetDesc.enumerable : true,
+            writable: targetDesc ? targetDesc.writable : false,
+            value: Reflect.get(contextProperties, prop, contextProperties),
+          };
+        }
+        if (typeof prop === 'string' && injections.has(prop)) {
+          return {
+            configurable: true,
+            enumerable: true,
+            writable: false,
+            value: injections.get(prop),
+          };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
       },
     });
     installedPlugin.proxy = proxy;
 
-    for (const [key, service] of Object.entries(plugin.inject ?? {})) {
+    for (const [key, service] of injectEntries) {
       injections.set(key, resolve(service));
     }
-    for (const [key, token] of Object.entries(plugin.optionalInject ?? {})) {
+    for (const [key, token] of optionalInjectEntries) {
       injections.set(key, tryResolve(token));
     }
     return proxy;
