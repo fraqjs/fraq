@@ -1,5 +1,16 @@
 # @fraqjs/plugin-cli-integration
 
+## 1.1.2
+
+### Patch Changes
+
+- Updated dependencies [74b1815]
+- Updated dependencies [e6a53e1]
+- Updated dependencies [7578df6]
+- Updated dependencies [da981f5]
+  - @fraqjs/kernel@1.2.0
+  - @fraqjs/cli-protocol@1.1.2
+
 ## 1.1.1
 
 ### Patch Changes

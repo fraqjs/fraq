@@ -1,5 +1,17 @@
 # @fraqjs/cli
 
+## 1.1.2
+
+### Patch Changes
+
+- da981f5: 移除 `ContextBuilder`，将 `defineContext` 简化为单一 `setup` 回调函数，并同步精简 Fraq Core 与 CLI 的上下文定义
+- Updated dependencies [74b1815]
+- Updated dependencies [e6a53e1]
+- Updated dependencies [7578df6]
+- Updated dependencies [da981f5]
+  - @fraqjs/kernel@1.2.0
+  - @fraqjs/cli-protocol@1.1.2
+
 ## 1.1.1
 
 ### Patch Changes
