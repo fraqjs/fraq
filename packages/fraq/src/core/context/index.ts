@@ -34,6 +34,7 @@ interface RootOptions {
 
 interface Subsystems {
   readonly baseClient: MilkyClient;
+  readonly reconnectOptions: ReconnectOptions | undefined;
   readonly eventBus: Emitter<EventMap>;
   readonly detachParentEvents: (() => void) | undefined;
   readonly apiHooks: ApiHookRegistry;
@@ -118,6 +119,7 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
       detachParentEvents = () => parent.systems.eventBus.off('*', parentEventForwarder);
     }
 
+    const reconnectOptions = rootOptions?.options?.reconnect ?? parent?.systems.reconnectOptions;
     const apiHooks = subsystem({
       name: 'apiHooks',
       create: () => new ApiHookRegistry(baseClient, parent?.systems.apiHooks, name, getState),
@@ -126,7 +128,7 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
     const eventSources = subsystem({
       name: 'eventSources',
       create: () =>
-        new EventSourceRegistry(rootOptions?.options?.reconnect, logger, getState, (event) => {
+        new EventSourceRegistry(reconnectOptions, name, logger, getState, (event) => {
           eventBus.emit(event.event_type, event);
         }),
       activate: (registry) => registry.startAll(),
@@ -135,6 +137,7 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
 
     return {
       baseClient,
+      reconnectOptions,
       eventBus,
       detachParentEvents,
       apiHooks,
