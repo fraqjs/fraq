@@ -40,8 +40,8 @@ interface Builtins {
   readonly pluginLabel: string;
 }
 
-const Runtime = defineContext<RootOptions, ForkOptions>()
-  .subsystems<Subsystems>(({ rootOptions, forkOptions, parent, subsystem }) => {
+const Runtime = defineContext<RootOptions, ForkOptions, Builtins, Subsystems>(
+  ({ rootOptions, forkOptions, parent, subsystem }) => {
     const calls = rootOptions?.calls ?? parent?.systems.calls;
     if (!calls) throw new Error('Missing calls');
     const inheritedLabel = rootOptions?.label ?? forkOptions?.label ?? parent?.systems.inheritedLabel ?? 'unknown';
@@ -58,19 +58,20 @@ const Runtime = defineContext<RootOptions, ForkOptions>()
       deactivate: (v) => void v.push(`deactivate:${inheritedLabel}`),
       stop: (v) => void v.push(`stop:${inheritedLabel}`),
     });
-    return { calls, inheritedLabel, failActivate };
-  })
-  .builtins<Builtins>(({ systems }) => ({ label: systems.inheritedLabel, pluginLabel: 'context' }))
-  .plugins({
-    create: ({ plugin }) => ({ pluginLabel: `plugin:${plugin.name}` }),
-    applying: ({ systems, plugin }) => void systems.calls.push(`apply:${plugin.name}`),
-    starting: ({ systems, plugin }) => void systems.calls.push(`starting:${plugin.name}`),
-  })
-  .wire(({ systems }) => {
-    systems.calls.push(`wire:${systems.inheritedLabel}`);
-    return () => void systems.calls.push(`unwire:${systems.inheritedLabel}`);
-  })
-  .build();
+    calls.push(`wire:${inheritedLabel}`);
+
+    return {
+      systems: { calls, inheritedLabel, failActivate },
+      builtins: { label: inheritedLabel, pluginLabel: 'context' },
+      plugins: {
+        create: (plugin) => ({ pluginLabel: `plugin:${plugin.name}` }),
+        applying: (plugin) => void calls.push(`apply:${plugin.name}`),
+        starting: (plugin) => void calls.push(`starting:${plugin.name}`),
+      },
+      unwire: () => void calls.push(`unwire:${inheritedLabel}`),
+    };
+  },
+);
 
 type Context = ContextOf<typeof Runtime>;
 const definePlugin = createPluginFactory<Context>();

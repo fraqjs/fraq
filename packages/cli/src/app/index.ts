@@ -31,17 +31,6 @@ export interface AppLifecycleOptions extends WatchAppOptions {
   >;
 }
 
-interface SessionSystems {
-  logs: LogRegistry;
-  editor: ConfigEditor;
-  processes: ProcessRegistry;
-  runtimes: RuntimeStore;
-  sources: ConfigSourceRegistry;
-  lifecycle: LifecycleManager;
-  control: CliControl;
-  signals: SignalRegistry;
-}
-
 interface SessionBuiltins {
   reconcile(): Promise<void>;
   restart(): void;
@@ -52,9 +41,10 @@ interface SessionBuiltins {
 
 // One kernel context represents one watch session. Stop hooks release runtime
 // directories only after deactivation has drained work and terminated processes.
-export const AppLifecycle = defineContext<AppLifecycleOptions>()
-  .subsystems<SessionSystems>(({ rootOptions, getState, subsystem }) => {
+export const AppLifecycle = defineContext<AppLifecycleOptions, undefined, SessionBuiltins>(
+  ({ context, rootOptions, subsystem }) => {
     if (!rootOptions) throw new Error('App lifecycle requires root options.');
+    const getState = () => context.state;
     const options: WatchAppOptions = { initialFiles: new Set(rootOptions.initialFiles), prepare: rootOptions.prepare };
     const logs = subsystem({ name: 'logs', create: () => new LogRegistry(), stop: (value) => value.close() });
     const editor = subsystem({ name: 'editor', create: () => new ConfigEditor() });
@@ -83,7 +73,7 @@ export const AppLifecycle = defineContext<AppLifecycleOptions>()
         (rootOptions.dependencies?.createSources ?? createConfigSourceRegistry)({
           files: options.initialFiles,
           onChange: (files) => {
-            if (getState() === 'started' || getState() === 'starting') lifecycle.filesChanged(files);
+            if (context.state === 'started' || context.state === 'starting') lifecycle.filesChanged(files);
           },
           onError: (error) =>
             logs.error(
@@ -120,22 +110,22 @@ export const AppLifecycle = defineContext<AppLifecycleOptions>()
       start: (value) => value.start(),
       stop: (value) => value.close(),
     });
-    return { logs, editor, processes, runtimes, sources, lifecycle, control, signals };
-  })
-  .builtins<SessionBuiltins>(({ systems }) => ({
-    reconcile: () => systems.lifecycle.reconcile(),
-    restart: () => systems.lifecycle.restart(),
-    status: () => systems.lifecycle.status(),
-    shutdown: (signal) => systems.lifecycle.shutdown(signal),
-    async waitForExit() {
-      const result = await Promise.race([systems.lifecycle.waitForExit(), systems.signals.exit]);
-      return systems.signals.exitCode ?? result;
-    },
-  }))
-  .wire(({ context, systems }) => {
-    systems.lifecycle.bindStop(() => context.stop());
-  })
-  .build();
+    lifecycle.bindStop(() => context.stop());
+
+    return {
+      builtins: {
+        reconcile: () => lifecycle.reconcile(),
+        restart: () => lifecycle.restart(),
+        status: () => lifecycle.status(),
+        shutdown: (signal) => lifecycle.shutdown(signal),
+        async waitForExit() {
+          const result = await Promise.race([lifecycle.waitForExit(), signals.exit]);
+          return signals.exitCode ?? result;
+        },
+      },
+    };
+  },
+);
 
 export async function startWatchedApp(options: WatchAppOptions): Promise<number> {
   const session = AppLifecycle.create(options);

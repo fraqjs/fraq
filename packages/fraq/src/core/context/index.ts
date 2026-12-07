@@ -36,9 +36,7 @@ interface Subsystems {
   readonly baseClient: MilkyClient;
   readonly reconnectOptions: ReconnectOptions | undefined;
   readonly eventBus: Emitter<EventMap>;
-  readonly detachParentEvents: (() => void) | undefined;
   readonly apiHooks: ApiHookRegistry;
-  readonly eventSources: EventSourceRegistry;
 }
 
 interface Builtins {
@@ -99,17 +97,18 @@ function createSession(client: MilkyClient, selfId: number, message: IncomingMes
   };
 }
 
-const ContextRuntime = defineContext<RootOptions, Filter>()
-  .subsystems<Subsystems>(({ name, logger, rootOptions, forkOptions, parent, getState, subsystem }) => {
+const ContextRuntime = defineContext<RootOptions, Filter, Builtins, Subsystems>(
+  ({ context, rootOptions, forkOptions, parent, subsystem }) => {
     const baseClient = rootOptions?.baseClient ?? parent?.systems.baseClient;
     if (!baseClient) {
-      throw new Error(`Sub context "${name}" does not have a parent client.`);
+      throw new Error(`Sub context "${context.name}" does not have a parent client.`);
     }
+    const getState = () => context.state;
     const eventBus = mitt<EventMap>();
     let detachParentEvents: (() => void) | undefined;
     if (parent) {
       const parentEventForwarder = <K extends keyof EventMap>(type: K, event: EventMap[K]) => {
-        if (getState() !== 'started') {
+        if (context.state !== 'started') {
           return;
         }
         try {
@@ -118,7 +117,7 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
             return;
           }
         } catch (error) {
-          logger.error(`Error evaluating fork filter for event ${type}`, error);
+          context.logger.error(`Error evaluating fork filter for event ${type}`, error);
           return;
         }
         eventBus.emit(type, event);
@@ -130,97 +129,31 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
     const reconnectOptions = rootOptions?.options?.reconnect ?? parent?.systems.reconnectOptions;
     const apiHooks = subsystem({
       name: 'apiHooks',
-      create: () => new ApiHookRegistry(baseClient, parent?.systems.apiHooks, name, getState),
+      create: () => new ApiHookRegistry(baseClient, parent?.systems.apiHooks, context.name, getState),
       stop: (registry) => registry.clear(),
     });
     const eventSources = subsystem({
       name: 'eventSources',
       create: () =>
-        new EventSourceRegistry(reconnectOptions, name, logger, getState, (event) => {
+        new EventSourceRegistry(reconnectOptions, context.name, context.logger, getState, (event) => {
           eventBus.emit(event.event_type, event);
         }),
       activate: (registry) => registry.startAll(),
       deactivate: (registry) => registry.stop(),
     });
 
-    return {
-      baseClient,
-      reconnectOptions,
-      eventBus,
-      detachParentEvents,
-      apiHooks,
-      eventSources,
-    };
-  })
-  .builtins<Builtins>(({ name, logger, rootOptions, parent, systems, getState }) => {
     const router = new Router().setActivationResolver(
       rootOptions?.options?.routing?.activationResolver ??
         parent?.context.routeActivationResolver ??
         defaultRouteActivationResolver,
     );
-    return {
-      router,
-      get routeActivationResolver() {
-        return router.getActivationResolver();
-      },
-      client: systems.apiHooks.client,
-      on<K extends keyof EventMap>(type: K, handler: (event: EventMap[K]) => void | Promise<void>): () => void {
-        const state = getState();
-        if (state === 'stopping') {
-          throw new Error(`Context "${name}" cannot register event handlers while it is stopping.`);
-        }
-        if (state === 'stopped') {
-          throw new Error(`Context "${name}" cannot register event handlers after it has stopped.`);
-        }
-        const wrappedHandler = async (event: EventMap[K]) => {
-          try {
-            if (getState() !== 'started') {
-              return;
-            }
-            await handler(event);
-          } catch (error) {
-            logger.error(`Error handling event ${type}`, error);
-          }
-        };
-        systems.eventBus.on(type, wrappedHandler);
-        return () => systems.eventBus.off(type, wrappedHandler);
-      },
-      installEventSource: (eventSource) => systems.eventSources.install(eventSource),
-      hookApi: (endpointOrHook: ApiEndpointName | AnyApiHook, hook?: ApiHook<ApiEndpointName>) =>
-        systems.apiHooks.register(endpointOrHook, hook),
-      createSession: (selfId, message) => createSession(systems.apiHooks.client, selfId, message),
-    };
-  })
-  .plugins({
-    create({ context, plugin }) {
-      return { router: context.router.withMeta({ context: context.name, plugin: plugin.name }) };
-    },
-    applying({ context, plugin }) {
-      let message = `Applying plugin ${plugin.name}`;
-      const injectedServices = [
-        ...Object.values(plugin.inject ?? {}).map((service) => service.name),
-        ...Object.values(plugin.optionalInject ?? {}).map((token) => `${token.key}?`),
-      ];
-      const providedServices = (plugin.provides ?? []).map((service) => service.name);
-      if (injectedServices.length > 0) {
-        message += `, injects: [${injectedServices.join(', ')}]`;
-      }
-      if (providedServices.length > 0) {
-        message += `, provides: [${providedServices.join(', ')}]`;
-      }
-      context.logger.info(message);
-    },
-    starting({ context, plugin }) {
-      context.logger.debug(`Plugin ${plugin.name} is starting...`);
-    },
-  })
-  .wire(({ context, systems }) => {
+
     const handleMessage = async ({ self_id, data: message }: EventMap['message_receive']) => {
       try {
         if (context.state !== 'started') {
           return;
         }
-        await context.router.dispatch(context.createSession(self_id, message), message);
+        await router.dispatch(createSession(apiHooks.client, self_id, message), message);
       } catch (error) {
         context.logger.error(
           `Error routing command (scene=${message.message_scene} peer=${message.peer_id} ` +
@@ -229,14 +162,76 @@ const ContextRuntime = defineContext<RootOptions, Filter>()
         );
       }
     };
-    systems.eventBus.on('message_receive', handleMessage);
-    return () => {
-      systems.eventBus.off('message_receive', handleMessage);
-      systems.detachParentEvents?.();
-      systems.eventBus.all.clear();
+    eventBus.on('message_receive', handleMessage);
+
+    return {
+      systems: {
+        baseClient,
+        reconnectOptions,
+        eventBus,
+        apiHooks,
+      },
+      builtins: {
+        router,
+        get routeActivationResolver() {
+          return router.getActivationResolver();
+        },
+        client: apiHooks.client,
+        on<K extends keyof EventMap>(type: K, handler: (event: EventMap[K]) => void | Promise<void>): () => void {
+          const state = context.state;
+          if (state === 'stopping') {
+            throw new Error(`Context "${context.name}" cannot register event handlers while it is stopping.`);
+          }
+          if (state === 'stopped') {
+            throw new Error(`Context "${context.name}" cannot register event handlers after it has stopped.`);
+          }
+          const wrappedHandler = async (event: EventMap[K]) => {
+            try {
+              if (context.state !== 'started') {
+                return;
+              }
+              await handler(event);
+            } catch (error) {
+              context.logger.error(`Error handling event ${type}`, error);
+            }
+          };
+          eventBus.on(type, wrappedHandler);
+          return () => eventBus.off(type, wrappedHandler);
+        },
+        installEventSource: (eventSource) => eventSources.install(eventSource),
+        hookApi: (endpointOrHook: ApiEndpointName | AnyApiHook, hook?: ApiHook<ApiEndpointName>) =>
+          apiHooks.register(endpointOrHook, hook),
+        createSession: (selfId, message) => createSession(apiHooks.client, selfId, message),
+      },
+      plugins: {
+        create: (plugin) => ({ router: router.withMeta({ context: context.name, plugin: plugin.name }) }),
+        applying(plugin) {
+          let message = `Applying plugin ${plugin.name}`;
+          const injectedServices = [
+            ...Object.values(plugin.inject ?? {}).map((service) => service.name),
+            ...Object.values(plugin.optionalInject ?? {}).map((token) => `${token.key}?`),
+          ];
+          const providedServices = (plugin.provides ?? []).map((service) => service.name);
+          if (injectedServices.length > 0) {
+            message += `, injects: [${injectedServices.join(', ')}]`;
+          }
+          if (providedServices.length > 0) {
+            message += `, provides: [${providedServices.join(', ')}]`;
+          }
+          context.logger.info(message);
+        },
+        starting(plugin) {
+          context.logger.debug(`Plugin ${plugin.name} is starting...`);
+        },
+      },
+      unwire() {
+        eventBus.off('message_receive', handleMessage);
+        detachParentEvents?.();
+        eventBus.all.clear();
+      },
     };
-  })
-  .build();
+  },
+);
 
 export type Context = ContextOf<typeof ContextRuntime>;
 
